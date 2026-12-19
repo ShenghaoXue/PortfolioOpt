@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local research data, environments and generated reports
+.DS_Store
+/data/
+/results/
+/.venv*/
