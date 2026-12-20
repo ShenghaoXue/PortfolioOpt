@@ -2,7 +2,7 @@
 
 Build and compare portfolios from a pandas return panel. Choose a risk model, estimate expected returns or express investor views, then solve for labeled weights. The same allocation objects work in a rolling backtest.
 
-[Methods and assumptions](docs/methods.md) · [Historical comparison](docs/benchmark.md) · [Offline example](examples/quickstart.py)
+[Methods and assumptions](docs/methods.md) · [Covariance shrinkage](docs/shrinkage.md) · [Historical comparison](docs/benchmark.md) · [Offline example](examples/quickstart.py)
 
 ## Install and try it
 
@@ -16,7 +16,7 @@ python -m examples.quickstart
 python -m pytest -q
 ```
 
-For a library-only installation, use `python -m pip install .`. The demo generates simulated returns locally. Only the [industry example](examples/compare.py) downloads data.
+For a library-only installation, use `python -m pip install .`. The demo generates simulated returns locally. The optional industry comparisons use a [cached download](examples/industry_data.py).
 
 ## Construct a portfolio
 
@@ -47,7 +47,7 @@ Every `Allocation` includes `weights`, annual `expected_return` and `volatility`
 | Purpose | Entry point |
 | --- | --- |
 | Convert aligned adjusted prices | `returns_from_prices(prices)` |
-| Estimate risk | `estimate(returns, method=...)` with `sample`, `diagonal`, `ledoit_wolf`, `oas` or `ewma` |
+| Estimate risk | `estimate(returns, method=...)` with `sample`, `ewma`, or [linear and nonlinear shrinkage](docs/shrinkage.md) including `ledoit_wolf`, `oas` and `qis` |
 | Mean-variance optimization (MVO) | `mean_variance(moments, objective)` with `min_variance`, `max_sharpe`, `utility` or `max_return` |
 | Trace the efficient frontier | `efficient_frontier(moments, points=20)` |
 | Control mean estimation risk | `mean_variance(moments, "utility", mean_uncertainty=...)` |
@@ -61,6 +61,19 @@ Every `Allocation` includes `weights`, annual `expected_return` and `volatility`
 | Tail risk and scenario decisions | `minimum_cvar(returns)` and `scenario_utility(returns)` |
 | Benchmarks and implementation | `equal_weight`, `inverse_volatility`, `maximum_diversification`, `minimum_tracking_error`, `evaluate` |
 | Historical evaluation and portfolio insurance | `walk_forward`, `backtest`, `cppi_sleeve` |
+
+## Choose a covariance estimator
+
+`po.estimate(returns)` uses **Ledoit–Wolf**. It estimates how far to pull the covariance toward a common variance and zero correlations. Use `lw_constant_correlation` to keep individual variances and shrink correlations toward their average. Quadratic inverse shrinkage (`qis`) adjusts each eigenvalue separately and works even when assets outnumber observations.
+
+```python
+for method in ("ledoit_wolf", "lw_constant_correlation", "qis"):
+    fitted = po.estimate(returns, method=method)
+    portfolio = po.mean_variance(fitted)
+    print(method, fitted.shrinkage_intensity, portfolio.volatility)
+```
+
+The intensity is the weight on the linear target. QIS has no single weight and reports `None`. See the [estimator guide and comparisons](docs/shrinkage.md) for target choices, normalization and rank requirements. Run `python -m examples.shrinkage` for an offline simulation or add `--industry` for the ten-industry backtest.
 
 ## Budget fourth-moment risk across factors
 

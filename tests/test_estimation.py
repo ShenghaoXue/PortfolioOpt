@@ -1,3 +1,5 @@
+from typing import get_args
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -18,7 +20,12 @@ def test_prices_and_sample():
 @pytest.mark.parametrize("method,reference", [("ledoit_wolf", ledoit_wolf), ("oas", oas)])
 def test_shrinkage(history, method, reference):
     fitted = po.estimate(history, method=method)
-    np.testing.assert_allclose(fitted.covariance, reference(history.to_numpy())[0] * 252)
+    covariance, intensity = reference(history.to_numpy())
+    np.testing.assert_allclose(fitted.covariance, covariance * 252)
+    assert fitted.covariance_method == method
+    assert fitted.shrinkage_intensity == pytest.approx(intensity)
+    if method == "ledoit_wolf":
+        pd.testing.assert_frame_equal(po.estimate(history).covariance, fitted.covariance)
 
 
 def test_diagonal_shrinkage(history):
@@ -26,6 +33,7 @@ def test_diagonal_shrinkage(history):
     sample = history.cov().to_numpy() * 252
     desired = 0.95 * sample + 0.05 * np.diag(np.diag(sample))
     np.testing.assert_allclose(diagonal.covariance, desired)
+    assert diagonal.shrinkage_intensity == 0.05
 
 
 def test_ewma_matches_weighted_covariance(history):
@@ -56,7 +64,7 @@ def test_invalid_prices(value):
         po.returns_from_prices(pd.DataFrame({"A": [1.0, value, 3.0]}))
 
 
-@pytest.mark.parametrize("method", ["sample", "ledoit_wolf", "oas", "diagonal", "ewma"])
+@pytest.mark.parametrize("method", get_args(po.CovarianceMethod))
 def test_single_asset(history, method):
     m = po.estimate(history[["Gold"]], method=method)
     for strategy in [

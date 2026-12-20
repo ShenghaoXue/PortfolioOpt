@@ -13,7 +13,14 @@ The data contract is one observation per row, one asset per column. Use a unique
 | `sample` | Sample mean and covariance with denominator $n-1$ |
 | `diagonal` | $(1-s)C + s\,\mathrm{diag}(C)$ with $s=0.05$ by default. Here $\mathrm{diag}(C)$ keeps only diagonal entries. |
 | `ledoit_wolf`, `oas` | Scikit-learn shrinkage toward a scaled identity, with maximum-likelihood covariance normalization |
+| `lw_unknown_mean` | Scaled identity with a finite-sample correction for estimating the mean |
+| `oas_extended` | Experimental OAS extension using fourth moments, with maximum-likelihood normalization |
+| `lw_diagonal`, `lw_constant_correlation`, `lw_single_factor` | Estimate a target weight while preserving each sample variance |
+| `lw_constant_covariance` | Shrink variances toward their average and covariances toward a separate average |
+| `qis`, `lis`, `gis` | Quadratic, linear and geometric inverse shrinkage of the sample spectrum. Only `qis` supports more assets than centered degrees of freedom. |
 | `ewma` | Normalized weights proportional to $2^{-\mathrm{age}/h}$. Both moments use these weights. The covariance correction divides by $1-\sum_i a_i^2$ for normalized weights $a$. |
+
+A fitted `Moments` object records `covariance_method` and `shrinkage_intensity`. The latter is the scalar target weight for linear shrinkage and `None` otherwise. Only `diagonal` uses the explicit `shrinkage=` argument. The `lw_*` and inverse shrinkage methods use $n-1$ for $n$ rows. See the [shrinkage guide](shrinkage.md) for assumptions, formulas, reference checks and a matched comparison.
 
 Even with annual forecasts, `returns`, scenario losses, and Bayesian prior inputs are **per observation**. Macroeconomic views, mean-variance targets, the risk-free rate, and tracking-error limits are **annual**.
 
