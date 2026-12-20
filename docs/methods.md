@@ -75,6 +75,38 @@ Normalizing $x$ by its sum preserves fractional contributions. Zero budgets excl
 
 Multistart SLSQP minimizes squared factor-share errors under long-only limits. The problem is nonconvex. A high common-factor loading can make equal factor budgets unattainable. A position cap can reduce concentration while increasing the residual. Always examine `factor_budgets`, `factor_risk_shares` and `max_budget_error` in the diagnostics. This implementation requires full-rank centered returns and uses every component.
 
+### Kurtosis-based factor risk parity
+
+`kurtosis_factor_risk_parity` implements the factor attribution and objective in [Bosch and Borovkova (2024), equations 11 and 13–19](https://ssrn.com/abstract=4943995). The asset weights $w$ sum to one. For the $T \times N$ matrix $X$ of column-centered asset returns, let $p=Xw$. The per-observation risk and its normalized gradient are
+
+$$
+R(w)=\left(\frac{1}{T}\sum_t p_t^4\right)^{1/4},
+\qquad g=\frac{\nabla R}{R}=\frac{X^\top p^{\circ 3}}{\sum_t p_t^4}.
+$$
+
+For an $N \times M$ loading matrix $A$ with independent columns, the factor exposures are $y=A^\top w$. With $A^+$ the Moore–Penrose inverse, the factor shares, idiosyncratic share and objective are
+
+$$
+s=y\circ(A^+g),\qquad s_{\mathrm{idio}}=1-\sum_j s_j,
+\qquad \min_w\sum_{j=1}^M(s_j-b_j)^2.
+$$
+
+Each share uses **total** portfolio risk as its denominator. The residual can be negative when it offsets factor risk. For example, shares of 55% and 35% leave 10% in the residual. With equal budgets, the largest gap is 15 percentage points. For $A=I$ the formula reduces to asset-level fourth-moment parity.
+
+Choose one source of loadings. Each asset needs positive sample volatility.
+
+- `loadings` takes a DataFrame indexed by asset name with one column per factor. Row order is aligned to the returns.
+- `factor_returns` takes a panel with exactly the same dates as the asset returns. Each asset is regressed on the factors with an intercept. Only the slopes enter $A$. Supply excess returns when the factor specification requires them. To use different data for fitting exposures and measuring risk, estimate the slopes separately and pass `loadings`.
+- `n_components` selects the leading directions from the standardized-return PCA above. With no arguments the model uses all components. The retained count cannot exceed the rank of the centered panel. Risk is measured on the original asset returns. Scaling or flipping an individual loading column cancels between its exposure and marginal risk.
+
+Supply nonnegative `budgets` summing to one by **factor name** (e.g. `PC1` and `PC2`), or omit them for $1/M$ each. A zero target asks for zero contribution. It need not exclude any particular asset.
+
+The solver first tries an exact fourth-moment budget in portfolios formed from the columns of $(A^+)^\top$, oriented using equal-weight exposures. It accepts this solution only if it fits the budgets and asset limits. Otherwise multistart SLSQP minimizes the squared gaps in asset weights. The analytic gradient uses scenario products, avoiding an $N^2 \times N^2$ co-kurtosis matrix. The objective is nonconvex, so the fit can be approximate and solutions need not be unique.
+
+The default portfolio is long-only. `max_weight` caps each long position. `max_short` caps the **sum** of absolute short positions, so `max_short=0.30, max_weight=1.30` permits up to 130% long and 30% short. These are limits, with no requirement to borrow.
+
+Inspect `diagnostics` after each fit. `factor_budgets`, `factor_risk_shares`, `idiosyncratic_risk_share` and `max_budget_error` describe the fit. `loadings` and `factor_exposures` use the original factor units. `total_risk`, `factor_risk_contributions` and `idiosyncratic_risk` are amounts per observation. `risk_shares` gives asset-level fourth-moment shares. The standard `Allocation.risk_contributions` field still reports volatility shares using sample covariance.
+
 ### Hierarchical risk parity
 
 Following [López de Prado](https://papers.ssrn.com/sol3/Delivery.cfm?abstractid=2708678), `hierarchical_risk_parity` builds a dendrogram, orders the leaves, and bisects the ordered list recursively. Distance is $\sqrt{(1-\rho_{ij})/2}$ by default. `distance="profile"` clusters Euclidean distances between rows of that distance matrix, matching the two-stage distance variant. Choose `single`, `complete`, `average`, or `ward` linkage.

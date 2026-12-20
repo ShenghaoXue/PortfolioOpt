@@ -138,8 +138,16 @@ def scenario_risk_parity(
     data = observations(returns)
     moments = estimate(data, method="sample", periods_per_year=periods_per_year)
     b = _budget(moments.assets, budgets)
+    w, shares = _scenario_weights(data.to_numpy(), b, measure)
+    return _report(moments, w, b, shares, measure)
+
+
+def _scenario_weights(
+    returns: np.ndarray, b: np.ndarray, measure: Literal["downside", "fourth_moment"]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Solve scenario budgets in asset or factor coordinates."""
     active = b > 0
-    x = data.to_numpy()[:, active]
+    x = returns[:, active]
     if measure == "downside":
         degree = 2
         scale = np.sqrt(np.mean(np.minimum(x, 0) ** 2, axis=0))
@@ -173,7 +181,7 @@ def scenario_risk_parity(
     w /= w.sum()
     shares = np.zeros_like(b)
     shares[active] = z * loss(z)[1]
-    return _report(moments, w, b, shares / shares.sum(), measure)
+    return w, shares / shares.sum()
 
 
 def hierarchical_risk_parity(

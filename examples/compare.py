@@ -92,6 +92,12 @@ def strategies(records):
         "PCA with 25% cap": lambda h: po.pca_risk_parity(
             h, periods_per_year=ANNUAL, max_weight=0.25
         ),
+        "KFRP (3 PCs)": lambda h: po.kurtosis_factor_risk_parity(
+            h, n_components=3, periods_per_year=ANNUAL
+        ),
+        "KFRP with 25% cap": lambda h: po.kurtosis_factor_risk_parity(
+            h, n_components=3, periods_per_year=ANNUAL, max_weight=0.25
+        ),
         "HRP": lambda h: po.hierarchical_risk_parity(moments(h)),
         "Black-Litterman": black_litterman,
         "Bayesian Gaussian": partial(bayesian, model="hierarchical", records=records),
@@ -113,6 +119,7 @@ def run(data: pd.DataFrame, output: Path) -> pd.DataFrame:
                     "strategy": name,
                     "date": history.index[-1],
                     "max_budget_error": result.diagnostics["max_budget_error"],
+                    "idiosyncratic_risk_share": result.diagnostics.get("idiosyncratic_risk_share"),
                 }
             )
         return result

@@ -53,12 +53,38 @@ Every `Allocation` includes `weights`, annual `expected_return` and `volatility`
 | Control mean estimation risk | `mean_variance(moments, "utility", mean_uncertainty=...)` |
 | Risk parity (RP) and custom budgets | `risk_parity(moments, budgets=...)` |
 | Hierarchical risk parity (HRP) | `hierarchical_risk_parity(moments, linkage_method="single")` |
-| Downside, fourth-moment, and PCA factor budgets | `scenario_risk_parity(returns, measure=...)` and `pca_risk_parity(returns)` |
+| Downside and kurtosis-based asset parity (KRP) | `scenario_risk_parity(returns, measure="downside")` or `measure="fourth_moment"` |
+| PCA volatility budgets | `pca_risk_parity(returns)` |
+| Kurtosis-based factor risk parity (KFRP) | `kurtosis_factor_risk_parity(returns, n_components=3)` or supply `loadings` or `factor_returns` |
 | Black–Litterman (BL) | `black_litterman(moments, market_weights, views)` |
 | Hierarchical Gaussian and Student-t MCMC, plus a conjugate baseline | `sample_posterior(returns, model=...)` |
 | Tail risk and scenario decisions | `minimum_cvar(returns)` and `scenario_utility(returns)` |
 | Benchmarks and implementation | `equal_weight`, `inverse_volatility`, `maximum_diversification`, `minimum_tracking_error`, `evaluate` |
 | Historical evaluation and portfolio insurance | `walk_forward`, `backtest`, `cppi_sleeve` |
+
+## Budget fourth-moment risk across factors
+
+KRP assigns risk budgets to assets. [KFRP](docs/methods.md#kurtosis-based-factor-risk-parity) assigns them to factors and returns tradable asset weights. Choose one factor model per call.
+
+```python
+from examples.quickstart import example_loadings
+
+# Fit the first three principal components on this return window.
+pca = po.kurtosis_factor_risk_parity(returns, n_components=3, max_weight=0.40)
+
+# Supply known asset-by-factor exposures and target shares by factor name.
+kfrp = po.kurtosis_factor_risk_parity(
+    returns, loadings=example_loadings(),
+    budgets={"Equity": 0.40, "Rates": 0.35, "Commodities": 0.25},
+)
+print(kfrp.weights)
+for result in (pca, kfrp):
+    d = result.diagnostics
+    print(pd.DataFrame({"Target": d["factor_budgets"], "Actual": d["factor_risk_shares"]}))
+    print("Residual share", d["idiosyncratic_risk_share"], "Largest gap", d["max_budget_error"])
+```
+
+With observed factor returns, use `factor_returns=factors` to estimate loadings by regression. In a rolling strategy, pass `factor_returns=factors.loc[history.index]` with each history window. Budgets default to equal shares of total fourth-moment risk. The signed residual completes the attribution. Exact parity can be infeasible under the asset limits.
 
 ## Express views and account for estimation uncertainty
 
@@ -111,8 +137,8 @@ python -m examples.compare
 python -m examples.chart
 ```
 
-The comparison evaluates 16 configurations using the [Kenneth R. French Data Library](https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/data_library.html). The archive stays in `.cache/`. The scripts write aggregate metrics, diagnostics, risk-budget errors and a chart to `results/`. Both directories are ignored by Git. Follow the provider's usage terms and keep the underlying data private.
+The comparison evaluates 18 configurations using the [Kenneth R. French Data Library](https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/data_library.html). The archive stays in `.cache/`. The scripts write aggregate metrics, diagnostics, risk-budget errors and a chart to `results/`. Both directories are ignored by Git. Follow the provider's usage terms and keep the underlying data private.
 
-[![Historical results for 16 portfolios, ordered by realized volatility](docs/comparison.png)](docs/benchmark.md)
+[![Historical results for 18 portfolios, ordered by realized volatility](docs/comparison.png)](docs/benchmark.md)
 
 The [study notes](docs/benchmark.md) explain the estimation windows, illustrative views, concentration, and limits of interpreting this historical sample.

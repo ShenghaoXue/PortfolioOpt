@@ -7,7 +7,7 @@ from .black_litterman import BlackLittermanResult, View, black_litterman
 from .constraints import Constraints, Exposure
 from .cppi import cppi_sleeve
 from .estimation import Moments, estimate, returns_from_prices
-from .factors import pca_risk_parity
+from .factors import kurtosis_factor_risk_parity, pca_risk_parity
 from .optimization import (
     efficient_frontier,
     maximum_diversification,
@@ -38,6 +38,7 @@ __all__ = [
     "evaluate",
     "hierarchical_risk_parity",
     "inverse_volatility",
+    "kurtosis_factor_risk_parity",
     "maximum_diversification",
     "mean_variance",
     "minimum_cvar",

@@ -1,6 +1,6 @@
 # Ten-industry walk-forward comparison
 
-From January 2005 through December 2025, **minimum variance** had the lowest annualized volatility (11.80%) and smallest peak-to-trough loss (33.69%) among the 16 configurations. **Risk parity** and **HRP** both reduced volatility relative to equal weighting and had slightly lower compound returns. **Bayesian Student-t** had a higher compound return than equal weighting, with a larger average top holding and more turnover.
+From January 2005 through December 2025, **minimum variance** had the lowest annualized volatility (11.80%) and smallest peak-to-trough loss (33.69%) among the 18 configurations. **Risk parity** and **HRP** both reduced volatility relative to equal weighting and had slightly lower compound returns. **Kurtosis-based factor risk parity (KFRP)** with three principal components had the highest compound return (15.53%) and averaged 82.8% in one industry.
 
 These figures describe one historical simulation. They do not establish future performance or a preferred investment strategy.
 
@@ -24,6 +24,8 @@ The table uses 252 monthly portfolio returns and 84 decisions per configuration.
 | Fourth-moment parity | 10.53% | 13.87% | 0.79 | -44.02% | 0.26× | 15.5% |
 | PCA risk budgets | 14.05% | 27.05% | 0.62 | -44.78% | 1.30× | 89.1% |
 | PCA with 25% cap | 11.75% | 19.40% | 0.67 | -51.36% | 0.75× | 25.0% |
+| KFRP (3 PCs) | 15.53% | 25.21% | 0.70 | -46.04% | 1.28× | 82.8% |
+| KFRP with 25% cap | 12.17% | 18.94% | 0.70 | -48.11% | 0.90× | 25.0% |
 | HRP | 10.16% | 13.44% | 0.79 | -42.83% | 0.67× | 20.1% |
 | Black-Litterman | 11.05% | 14.29% | 0.81 | -41.59% | 1.52× | 25.5% |
 | Bayesian Gaussian | 12.48% | 16.73% | 0.79 | -45.80% | 1.52× | 74.5% |
@@ -34,6 +36,10 @@ The table uses 252 monthly portfolio returns and 84 decisions per configuration.
 The unconstrained PCA fit averaged **89.1% in its largest position**. Its high return came with high realized volatility and a Sharpe of 0.62. This is an example of why factor budgets need a feasibility check.
 
 For each decision, we measured the largest absolute difference between achieved and requested risk shares. Standard, downside and fourth-moment asset budgets each stayed within 0.000001 percentage points. PCA's average largest factor gap was **28.3 percentage points**. We added the capped variant after seeing this concentration, so treat it as a sensitivity check. Its average largest factor gap rose to **60.5 percentage points**. The 25% cap reduced volatility but produced a deeper drawdown. The PCA objective is nonconvex and these residuals describe the computed solutions.
+
+[KFRP](methods.md#kurtosis-based-factor-risk-parity) targeted one third of total fourth-moment risk per retained factor. The average largest gap was **17.9 percentage points**. With the 25% position cap, the gap rose to **36.7 percentage points** and realized volatility fell from 25.21% to 18.94%. Both variants had a Sharpe of 0.70 at the precision shown.
+
+The average signed idiosyncratic share fell from 20.3% to 6.2% with the cap. A smaller residual can coexist with a larger budget gap when the modeled risk concentrates in one factor. The two KFRP rows use three factors and the PCA volatility rows use ten, so their gaps reflect different targets and risk measures. The per-decision values are in `results/budget_errors.csv`.
 
 ### Bayesian diagnostics
 
@@ -61,7 +67,7 @@ The scripts write `results/summary.csv`, `results/diagnostics.csv`, `results/bud
 
 **Timing.** The first training window ends November 2004. The first execution is at the December close, earning the January 2005 return. Each decision uses 60 trailing months, then the window moves ahead three months. Fees are 2.5 basis points times the sum of absolute instrument weight changes from drifted holdings. Every strategy is long-only and fully invested. There is no final liquidation charge.
 
-**Model settings.** [The comparison script](../examples/compare.py) uses Ledoit–Wolf covariance for the moment-based strategies. Mean-variance, robust, Black–Litterman and both Bayesian utility optimizations use risk aversion 4. Robust utility uses a unit uncertainty radius. Historical CVaR uses a 95% confidence level. HRP uses single linkage and pairwise correlation distance. Asset and factor risk budgets are equal. PCA shrinks factor covariance 5% toward its diagonal.
+**Model settings.** [The comparison script](../examples/compare.py) uses Ledoit–Wolf covariance for the moment-based strategies. Mean-variance, robust, Black–Litterman and both Bayesian utility optimizations use risk aversion 4. Robust utility uses a unit uncertainty radius. Historical CVaR uses a 95% confidence level. HRP uses single linkage and pairwise correlation distance. Asset and factor risk budgets are equal. PCA volatility budgeting shrinks factor covariance 5% toward its diagonal. KFRP refits the first three standardized-return principal directions in each trailing window and computes fourth moments on centered industry returns.
 
 **Views and priors.** An equal-weight reference serves as the BL market proxy. A hypothetical relative view assigns the trailing 12-month leader a three-percentage-point annual edge over the laggard at 50% confidence. This is an illustration, with no external analyst forecasts. Both Bayesian cases use the empirical priors in the [methods guide](methods.md#bayesian-models) and optimize one-period predictive moments after annualization. The Student-t case fixes six degrees of freedom.
 
