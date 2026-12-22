@@ -164,14 +164,14 @@ def _versions():
     return versions
 
 
-def _evidence(r: StrategyResult, study: Experiment) -> dict:
+def _evidence(r: StrategyResult, config: dict) -> dict:
     diagnostics = r.diagnostics
     out = dict(
         status=r.status,
         period=_period(r.daily.index),
         failure=r.failure,
         shortened_final_period=r.shortened,
-        sharpe_rate=_rate(vars(study), r),
+        sharpe_rate=_rate(config, r),
         approximate_fits=int((diagnostics.status == "approximate").sum()),
     )
     for key, fn in (
@@ -265,8 +265,12 @@ def run_experiment(
         "warnings": deepcopy(prepared.warnings),
         "skipped_components": deepcopy(prepared.skipped_components),
         "skipped_pipelines": prepared.skipped,
-        "seeds": {p.name: p.forecast.seed for p in study.pipelines if hasattr(p.forecast, "seed")},
-        "strategies": {key: _evidence(r, study) for key, r in results.items()},
+        "seeds": {
+            name: p["forecast"]["seed"]
+            for name, p in originals.items()
+            if "seed" in (p["forecast"] or {})
+        },
+        "strategies": {key: _evidence(r, config) for key, r in results.items()},
         "runtime_failures": [r.failure for r in results.values() if r.status in ("failed", "ruin")],
     }
     if save:

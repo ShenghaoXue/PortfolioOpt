@@ -18,29 +18,33 @@ from .components import REGISTRY, Dated, Pipeline, Shrinkage, identifier
 from .constraints import Constraints
 
 
-def _plain(value: Any) -> Any:
+def _plain(value: Any, cache_key: bool = False) -> Any:
     """Encode numeric inputs by label. Market panels are handled separately."""
     if value is pd.NA or (isinstance(value, float) and not np.isfinite(value)):
-        return None
+        # JSON represents missing numbers as null. The private validation
+        # key must distinguish an invalid number from an omitted setting.
+        return {"nonfinite": str(value)} if cache_key else None
     if isinstance(value, Dated):
-        return {"as_of": _plain(value.values)}
+        return {"as_of": _plain(value.values, cache_key)}
     if isinstance(value, pd.DataFrame):
         return {
             **({"date_index": True} if isinstance(value.index, pd.DatetimeIndex) else {}),
-            "index": _plain(value.index.tolist()),
-            "columns": _plain(value.columns.tolist()),
-            "data": _plain(value.to_numpy().tolist()),
+            **({"dtypes": list(map(str, value.dtypes))} if cache_key else {}),
+            "index": _plain(value.index.tolist(), cache_key),
+            "columns": _plain(value.columns.tolist(), cache_key),
+            "data": _plain(value.to_numpy().tolist(), cache_key),
         }
     if isinstance(value, pd.Series):
         if not value.index.is_unique:
             raise ValueError("numeric vectors must have unique labels")
-        return _plain(value.to_dict())
+        encoded = _plain(value.to_dict(), cache_key)
+        return {"dtype": str(value.dtype), "values": encoded} if cache_key else encoded
     if isinstance(value, Mapping):
-        return {str(k): _plain(v) for k, v in value.items()}
+        return {str(k): _plain(v, cache_key) for k, v in value.items()}
     if isinstance(value, (tuple, list, np.ndarray)):
-        return [_plain(v) for v in value]
+        return [_plain(v, cache_key) for v in value]
     if isinstance(value, np.generic):
-        return _plain(value.item())
+        return _plain(value.item(), cache_key)
     if isinstance(value, (date, datetime)):
         return value.isoformat()
     if isinstance(value, Path):
@@ -48,20 +52,20 @@ def _plain(value: Any) -> Any:
     if type(value) is Constraints:
         if not isinstance(value.class_bounds, Mapping):
             raise ValueError("class_bounds must map asset classes to limits")
-        config = {f.name: _plain(getattr(value, f.name)) for f in fields(value)}
+        config = {f.name: _plain(getattr(value, f.name), cache_key) for f in fields(value)}
         for sides in config["class_bounds"].values():
             if isinstance(sides, dict) and sides:
                 sides.setdefault("lower", 0.0)
                 sides.setdefault("upper", 1.0)
         return config
     if type(value) is View:
-        return {f.name: _plain(getattr(value, f.name)) for f in fields(value)}
+        return {f.name: _plain(getattr(value, f.name), cache_key) for f in fields(value)}
     if value is None or isinstance(value, (int, float, bool, str)):
         return value
     raise ValueError(f"unsupported input type {type(value).__name__}")
 
 
-def _encode(group: str, component: Any) -> dict | None:
+def _encode(group: str, component: Any, cache_key: bool) -> dict | None:
     if component is None:
         return None
     result = {"type": identifier(group, component)}
@@ -69,21 +73,25 @@ def _encode(group: str, component: Any) -> dict | None:
         return result
     for f in fields(component):
         value = getattr(component, f.name)
-        result[f.name] = _encode("budget", value) if f.name == "budget" else _plain(value)
+        result[f.name] = (
+            _encode("budget", value, cache_key) if f.name == "budget" else _plain(value, cache_key)
+        )
     return result
 
 
-def pipeline_config(pipeline: Pipeline) -> dict:
+def pipeline_config(pipeline: Pipeline, *, cache_key: bool = False) -> dict:
     if type(pipeline) is not Pipeline or type(pipeline.constraints) is not Constraints:
         raise ValueError("expected a built-in Pipeline and Constraints")
     config = {}
     for f in fields(pipeline):
         value = getattr(pipeline, f.name)
-        config[f.name] = _encode(f.name, value) if f.name in REGISTRY else _plain(value)
+        config[f.name] = (
+            _encode(f.name, value, cache_key) if f.name in REGISTRY else _plain(value, cache_key)
+        )
     return config
 
 
-def plan_config(study, fingerprint: str | None = None) -> dict:
+def plan_config(study, fingerprint: str | None = None, *, cache_key: bool = False) -> dict:
     config = {}
     for f in fields(study):
         if not f.init:
@@ -98,13 +106,13 @@ def plan_config(study, fingerprint: str | None = None) -> dict:
             else:
                 config[key] = str(Path(value).expanduser().resolve())
         elif key == "pipelines":
-            config[key] = [pipeline_config(p) for p in value]
+            config[key] = [pipeline_config(p, cache_key=cache_key) for p in value]
         elif key == "initial_cash" and value is None:
             config[key] = 1.0 if study.initial_holdings is None else 0.0
         elif key == "training":
-            config[key] = _encode("training", value)
+            config[key] = _encode("training", value, cache_key)
         else:
-            config[key] = _plain(value)
+            config[key] = _plain(value, cache_key)
     return config
 
 

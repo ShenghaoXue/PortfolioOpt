@@ -306,7 +306,7 @@ class Experiment:
         kind = "prices" if self.prices is not None else "returns"
         source = getattr(self, kind)
         token = _source_token(source)
-        serialized = json.dumps(plan_config(self), sort_keys=True, allow_nan=False)
+        serialized = json.dumps(plan_config(self, cache_key=True), sort_keys=True, allow_nan=False)
         signature = hashlib.sha256((serialized + token).encode()).hexdigest()
         if self._cache is None or self._signature != signature:
             prepared = _prepare(self, source, kind)

@@ -314,3 +314,36 @@ def test_zero_risk_metrics_and_comparison_disclosures(tmp_path, capsys):
         assert f"Panel ends {end.date()}" in output
     assert "look-ahead" in output and "zero volatility" in output
     assert set(po.load_experiment(first.path).benchmark.fills.asset) == {"003", "NA"}
+
+
+def test_invalid_numeric_change_cannot_reuse_a_validated_default(panel, tmp_path):
+    study = _study(panel, "returns", output_dir=tmp_path)
+    study.validate()
+    study.sharpe_rate = float("nan")
+    with pytest.raises(ValueError, match="sharpe_rate"):
+        study.run()
+    assert not (tmp_path / study.name).exists()
+    study.sharpe_rate = None
+    study.pipelines = [po.notebook_pipeline("ARP_STD")]
+    study.validate()
+    study.pipelines = [po.notebook_pipeline("ARP_STD", lower=np.nan)]
+    with pytest.warns(UserWarning, match="finite"):
+        assert "ARP_STD" in study.validate().skipped
+
+
+def test_numpy_numeric_settings_save_as_native_json(panel, tmp_path):
+    model = po.Bayesian(model="niw", seed=np.int64(23), draws=30, warmup=0, chains=2)
+    study = po.Experiment(
+        "native",
+        [po.Pipeline("model", po.MinimumVariance(), forecast=model)],
+        returns=panel.iloc[:22],
+        training=po.Rolling(21),
+        periods_per_year=np.int64(12),
+        sharpe_rate=np.float32(0.04),
+        rebalance="daily",
+        output_dir=tmp_path,
+    )
+    run = po.load_experiment(study.run().path)
+    assert run.manifest["seeds"] == {"model": 23}
+    assert run.strategies["model"].sharpe_rate == pytest.approx(0.04)
+    assert run.config["periods_per_year"] == 12

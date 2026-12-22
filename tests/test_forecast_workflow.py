@@ -242,3 +242,101 @@ def test_future_omega_waits_for_views(history):
     d = plan.pipelines["views"].decisions
     assert d[1].inputs["views"]["errors"] is None
     np.testing.assert_allclose(d[2].inputs["views"]["errors"], [[0.01]])
+
+
+def test_allocator_selection_matches_standalone_numerics_after_replay(history):
+    x = history.iloc[:82]
+    data = x.iloc[:-1]
+    sample = po.estimate(data, method="sample")
+    market = dict.fromkeys(x.columns, 1 / len(x.columns))
+    equilibrium = po.Moments(po.equilibrium_returns(sample.covariance, market), sample.covariance)
+    reference = dict(zip(x.columns, [0.1, 0.2, 0.3, 0.4], strict=True))
+    model = po.SampleCovariance()
+    factors = data.iloc[:, :2]
+    cases = [
+        (
+            po.Pipeline("hrp", po.HierarchicalRiskParity(), covariance=model),
+            po.hierarchical_risk_parity(sample),
+        ),
+        (
+            po.Pipeline("diversify", po.MaximumDiversification(), covariance=model),
+            po.maximum_diversification(sample),
+        ),
+        (
+            po.Pipeline("track", po.MinimumTrackingError(target=reference), covariance=model),
+            po.minimum_tracking_error(sample, reference),
+        ),
+        (
+            po.Pipeline(
+                "tangent", po.MaximumSharpe(), mean=po.Equilibrium(market), covariance=model
+            ),
+            po.mean_variance(equilibrium, "max_sharpe"),
+        ),
+        (
+            po.Pipeline(
+                "frontier",
+                po.EfficientFrontier(point=1, points=3),
+                mean=po.ArithmeticMean(),
+                covariance=model,
+            ),
+            po.efficient_frontier(sample, points=3)[1],
+        ),
+        (
+            po.Pipeline("utility", po.ScenarioUtility(risk_aversion=4), scenarios=po.Historical()),
+            po.scenario_utility(data, risk_aversion=4),
+        ),
+        (
+            po.Pipeline(
+                "loadings", po.KurtosisFactorRiskParity(po.EqualBudget(), factor_returns=factors)
+            ),
+            po.kurtosis_factor_risk_parity(data, factor_returns=factors),
+        ),
+        (
+            po.Pipeline("factors", po.KurtosisFactorRiskParity(po.EqualBudget(), n_components=2)),
+            po.kurtosis_factor_risk_parity(data, n_components=2),
+        ),
+    ]
+    plan = _single(x, [p for p, _ in cases]).to_config()
+    run = po.from_config(plan, returns=x).run(save=False)
+    assert not run.manifest["warnings"]
+    for pipeline, expected in cases:
+        result = run.strategies[pipeline.name]
+        assert result.status == "success"
+        np.testing.assert_allclose(result.targets.iloc[0][x.columns], expected.weights, atol=1e-7)
+
+
+def test_robust_posterior_uncertainty_uses_annual_mean_units(history):
+    x = history.iloc[:51, :3]
+    data = x.iloc[:-1]
+    annual = 12
+    model = po.QuadraticUtility(risk_aversion=4, mean_uncertainty="posterior")
+    settings = dict(model="niw", draws=50, warmup=0, chains=2, seed=321)
+    bayes = po.sample_posterior(data, periods_per_year=annual, **settings)
+    market = dict.fromkeys(data.columns, 1 / 3)
+    base = po.estimate(data, periods_per_year=annual, method="sample")
+    bl = po.black_litterman(base, market)
+    cases = [
+        (
+            po.Pipeline("bayes", model, forecast=po.Bayesian(**settings)),
+            bayes.predictive,
+            bayes.mean_covariance * annual,
+        ),
+        (
+            po.Pipeline(
+                "views",
+                model,
+                forecast=po.BlackLitterman(market_weights=market),
+                covariance=po.SampleCovariance(),
+            ),
+            bl.posterior,
+            bl.mean_covariance,
+        ),
+    ]
+    run = _single(x, [p for p, _, _ in cases], periods_per_year=annual).run(save=False)
+    for p, moments, uncertainty in cases:
+        expected = po.mean_variance(
+            moments, "utility", risk_aversion=4, mean_uncertainty=uncertainty
+        )
+        np.testing.assert_allclose(
+            run.strategies[p.name].targets.iloc[0][data.columns], expected.weights, atol=1e-7
+        )
