@@ -6,7 +6,7 @@ import pandas as pd
 from matplotlib.figure import Figure
 from matplotlib.transforms import blended_transform_factory
 
-from examples.industry_data import ROOT
+ROOT = Path(__file__).resolve().parents[1]
 
 LABELS = {
     "sample": "Sample covariance",

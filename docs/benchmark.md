@@ -1,4 +1,6 @@
-# Ten-industry walk-forward comparison
+# Archived ten-industry walk-forward comparison
+
+**Historical snapshot from version 0.1.** This study used monthly returns, full traded-value turnover, pairwise HRP distances and some individual position caps. The [current workflow](workflow.md) uses one-way turnover, class bounds and a different execution ledger. Use the archived figures only with the original conventions.
 
 From January 2005 through December 2025, **minimum variance** had the lowest annualized volatility (11.80%) and smallest peak-to-trough loss (33.69%) among the 18 configurations. **Risk parity** and **HRP** both reduced volatility relative to equal weighting and had slightly lower compound returns. **Kurtosis-based factor risk parity (KFRP)** with three principal components had the highest compound return (15.53%) and averaged 82.8% in one industry.
 
@@ -54,21 +56,14 @@ These diagnostics describe mixing for the monitored parameters. They do not test
 
 ## Reproduce the study
 
-Run these commands in the [project environment](../README.md#install-and-try-it).
-
-```bash
-python -m examples.compare
-python -m examples.chart
-```
-
-The scripts write `results/summary.csv`, `results/diagnostics.csv`, `results/budget_errors.csv` and `results/comparison.png`. Use `python -m examples.compare --refresh` to replace the local data cache. The scripts do not overwrite the study snapshot in `docs/`.
+The original scripts and environment instructions are available in the [0.1 repository snapshot](https://github.com/ShenghaoXue/PortfolioOpt/tree/04fcefe/examples). The current distribution uses the daily price examples instead.
 
 **Data.** The [Kenneth R. French Data Library](https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/data_library.html) provides the [10 Industry Portfolios](https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/Data_Library/det_10_ind_port.html). Only the monthly value-weighted section is used. The loader converts percentage points to decimals and rejects missing monthly observations or missing-value codes. The local slice contains 313 observations from December 1999 through December 2025. The provider allows research summaries and charts and prohibits redistribution of the underlying data. No raw data are included in the repository.
 
 **Timing.** The first training window ends November 2004. The first execution is at the December close, earning the January 2005 return. Each decision uses 60 trailing months, then the window moves ahead three months. Fees are 2.5 basis points times the sum of absolute instrument weight changes from drifted holdings. Every strategy is long-only and fully invested. There is no final liquidation charge.
 
-**Model settings.** [The comparison script](../examples/compare.py) uses Ledoit–Wolf covariance for the moment-based strategies. Mean-variance, robust, Black–Litterman and both Bayesian utility optimizations use risk aversion 4. Robust utility uses a unit uncertainty radius. Historical CVaR uses a 95% confidence level. HRP uses single linkage and pairwise correlation distance. Asset and factor risk budgets are equal. PCA volatility budgeting shrinks factor covariance 5% toward its diagonal. KFRP refits the first three standardized-return principal directions in each trailing window and computes fourth moments on centered industry returns.
+**Model settings.** [The comparison script](https://github.com/ShenghaoXue/PortfolioOpt/blob/04fcefe/examples/compare.py) uses Ledoit–Wolf covariance for the moment-based strategies. Mean-variance, robust, Black–Litterman and both Bayesian utility optimizations use risk aversion 4. Robust utility uses a unit uncertainty radius. Historical CVaR uses a 95% confidence level. HRP uses single linkage and pairwise correlation distance. Asset and factor risk budgets are equal. PCA volatility budgeting shrinks factor covariance 5% toward its diagonal. KFRP refits the first three standardized-return principal directions in each trailing window and computes fourth moments on centered industry returns.
 
 **Views and priors.** An equal-weight reference serves as the BL market proxy. A hypothetical relative view assigns the trailing 12-month leader a three-percentage-point annual edge over the laggard at 50% confidence. This is an illustration, with no external analyst forecasts. Both Bayesian cases use the empirical priors in the [methods guide](methods.md#bayesian-models) and optimize one-period predictive moments after annualization. The Student-t case fixes six degrees of freedom.
 
-**Reproducibility.** This run used Python 3.13.1, NumPy 2.5.5, pandas 3.1.2, SciPy 1.18.1, scikit-learn 1.10.0, CVXPY 1.9.4, Clarabel 0.11.1, and arviz-stats 1.3.3. Source history can be revised and numerical solvers can differ across versions. The normalized return panel's SHA-256 fingerprint was `a17b3d711fe60033aadb0605943476940953075be45ccbfde5fffd7d247ccf49`. The [loader](../examples/industry_data.py) prints a comparable fingerprint when the study runs.
+**Reproducibility.** This run used Python 3.13.1, NumPy 2.5.5, pandas 3.1.2, SciPy 1.18.1, scikit-learn 1.10.0, CVXPY 1.9.4, Clarabel 0.11.1, and arviz-stats 1.3.3. Source history can be revised and numerical solvers can differ across versions. The normalized return panel's SHA-256 fingerprint was `a17b3d711fe60033aadb0605943476940953075be45ccbfde5fffd7d247ccf49`. The [loader](https://github.com/ShenghaoXue/PortfolioOpt/blob/04fcefe/examples/industry_data.py) prints a comparable fingerprint when the study runs.

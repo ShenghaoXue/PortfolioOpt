@@ -7,11 +7,12 @@ import cvxpy as cp
 import numpy as np
 import pandas as pd
 from scipy.cluster.hierarchy import leaves_list, linkage
-from scipy.spatial.distance import pdist, squareform
+from scipy.spatial.distance import pdist
 
-from ._validation import OptimizationError, Vector, align, observations, risk_root
-from .constraints import Constraints, _rules, _solve
-from .estimation import Moments, estimate
+from ._fit import _share_fit
+from ._validation import OptimizationError, Vector, align, integer, observations, risk_root
+from .constraints import Constraints, _Limits, _resolve_limits, _rules, _solve
+from .estimation import Moments, _estimate
 from .result import Allocation, _allocation
 
 # Value, gradient and Hessian of a homogeneous loss at an unnormalized allocation.
@@ -67,6 +68,8 @@ def _report(
     shares: np.ndarray,
     measure: str,
     *,
+    denominator: float,
+    limits: _Limits,
     exact: bool = True,
 ) -> Allocation:
     error = float(np.max(np.abs(shares - b)))
@@ -76,6 +79,8 @@ def _report(
         moments,
         w,
         risk_measure=measure,
+        denominator=denominator,
+        limits=limits,
         budgets=pd.Series(b, index=moments.assets),
         risk_shares=pd.Series(shares, index=moments.assets),
         max_budget_error=error,
@@ -83,7 +88,11 @@ def _report(
 
 
 def risk_parity(
-    moments: Moments, budgets: Vector | None = None, *, constraints: Constraints | None = None
+    moments: Moments,
+    budgets: Vector | None = None,
+    *,
+    constraints: Constraints | None = None,
+    fit: Literal["log", "shares"] = "log",
 ) -> Allocation:
     """Solve equal or custom volatility budgets. Zero budgets exclude assets.
 
@@ -91,36 +100,63 @@ def risk_parity(
     imposed on normalized weights in a convex log-budget problem. Binding
     constraints can change achieved contributions, reported in diagnostics.
     """
-    b = _budget(moments.assets, budgets)
+    if fit not in ("log", "shares"):
+        raise ValueError("fit must be log or shares")
+    limits = _resolve_limits(constraints, moments.assets)
+    return _volatility_rp(moments, _budget(moments.assets, budgets), limits, fit)
+
+
+def _volatility_rp(moments: Moments, b: np.ndarray, limits: _Limits, fit: str) -> Allocation:
+    if limits.invested == 0:
+        return _allocation(moments, np.zeros_like(b), limits=limits)
     active = b > 0
     cov = moments.covariance.to_numpy()
+    if fit == "shares":
+        w, shares, denominator = _share_fit(np.sqrt(cov.diagonal()), b, limits, covariance=cov)
+        return _report(
+            moments, w, b, shares, "volatility", limits=limits, denominator=denominator, exact=False
+        )
     vol = np.sqrt(cov.diagonal()[active])
     if np.any(vol <= 0):
         raise ValueError("positive budgets require positive asset variances")
-    if constraints is None:
-        corr = cov[np.ix_(active, active)] / np.outer(vol, vol)
+    corr = cov[np.ix_(active, active)] / np.outer(vol, vol)
 
-        def loss(x: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
-            marginal = corr @ x
-            return float(x @ marginal / 2), marginal, corr
+    def loss(x: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
+        marginal = corr @ x
+        return float(x @ marginal / 2), marginal, corr
 
+    # If the unconstrained minimizer obeys the mandate, it also minimizes
+    # the constrained log-budget problem and preserves exact risk shares.
+    try:
         w = np.zeros_like(b)
         w[active] = _balance(loss, b[active], 2) / vol
-        w /= w.sum()
-    else:
+        w *= limits.invested / w.sum()
+        limits.check(w, moments)
+    except OptimizationError:
+        if not limits.constrained:
+            raise
         x = cp.Variable(len(b), nonneg=True)
         scale = cp.Variable(nonneg=True)
-        rules = _rules(x, moments, constraints, scale)
+        rules = _rules(x, moments, limits, scale)
         if not active.all():
             rules.append(x[~active] == 0)
         risk = cp.sum_squares(risk_root(cov) @ x) / 2
         objective = cp.Minimize(risk - b[active] @ cp.log(x[active]))
-        w = _solve(objective, rules, x)
+        w = _solve(objective, rules, x, limits, moments)
     marginal = cov @ w
     variance = w @ marginal
     if variance <= 0:
         raise OptimizationError("zero portfolio variance makes risk shares undefined")
-    return _report(moments, w, b, w * marginal / variance, "volatility", exact=constraints is None)
+    return _report(
+        moments,
+        w,
+        b,
+        w * marginal / variance,
+        "volatility",
+        limits=limits,
+        denominator=float(variance),
+        exact=not limits.constrained,
+    )
 
 
 def scenario_risk_parity(
@@ -129,6 +165,8 @@ def scenario_risk_parity(
     *,
     measure: Literal["downside", "fourth_moment"] = "downside",
     periods_per_year: int = 252,
+    fit: Literal["log", "shares"] = "log",
+    constraints: Constraints | None = None,
 ) -> Allocation:
     """Budget downside deviation around zero or the fourth central moment's fourth root.
 
@@ -136,10 +174,36 @@ def scenario_risk_parity(
     kurtosis is scale invariant and cannot be budgeted in the same way.
     """
     data = observations(returns)
-    moments = estimate(data, method="sample", periods_per_year=periods_per_year)
-    b = _budget(moments.assets, budgets)
-    w, shares = _scenario_weights(data.to_numpy(), b, measure)
-    return _report(moments, w, b, shares, measure)
+    annual = integer(periods_per_year, "periods_per_year")
+    if fit not in ("log", "shares") or (fit == "shares" and measure != "downside"):
+        raise ValueError("scenario share-error fit requires downside")
+    limits = _resolve_limits(constraints, data.columns)
+    if fit == "log" and limits.constrained and limits.invested:
+        raise ValueError("log scenario parity does not support optional limits")
+    return _scenario_rp(data, _budget(data.columns, budgets), measure, annual, fit, limits)
+
+
+def _scenario_rp(
+    data: pd.DataFrame, b: np.ndarray, measure: str, annual: int, fit: str, limits: _Limits
+) -> Allocation:
+    moments = _estimate(data, annual)
+    x = data.to_numpy()
+    if limits.invested == 0:
+        return _allocation(moments, np.zeros_like(b), limits=limits)
+    if fit == "shares":
+        w, shares, denom = _share_fit(x.std(axis=0, ddof=1), b, limits, scenarios=x)
+    else:
+        w, shares = _scenario_weights(x, b, measure)
+        w *= limits.invested
+        r = x @ w
+        denom = float(
+            np.mean(np.minimum(r, 0) ** 2)
+            if measure == "downside"
+            else np.mean((r - r.mean()) ** 4)
+        )
+    return _report(
+        moments, w, b, shares, measure, denominator=denom, limits=limits, exact=fit == "log"
+    )
 
 
 def _scenario_weights(
@@ -184,35 +248,30 @@ def _scenario_weights(
     return w, shares / shares.sum()
 
 
-def hierarchical_risk_parity(
-    moments: Moments,
-    *,
-    linkage_method: Literal["single", "average", "complete", "ward"] = "single",
-    distance: Literal["correlation", "profile"] = "correlation",
-) -> Allocation:
-    """Cluster by correlation, order leaves, then bisect using inverse-variance proxies.
+def hierarchical_risk_parity(moments: Moments) -> Allocation:
+    """Single-linkage clustering of correlation-distance profiles and recursive bisection."""
+    return _hrp(moments, _Limits())
 
-    'profile' uses Euclidean distances between rows of the correlation-distance
-    matrix. 'correlation' passes the condensed pairwise distances directly.
-    """
+
+def _hrp(moments: Moments, limits: _Limits) -> Allocation:
     cov = moments.covariance.to_numpy()
     n = len(cov)
     vol = np.sqrt(cov.diagonal())
     if np.any(vol <= 0):
         raise ValueError("HRP requires positive variances")
-    if linkage_method not in ("single", "average", "complete", "ward"):
-        raise ValueError(f"unknown linkage method {linkage_method!r}")
-    if distance not in ("correlation", "profile"):
-        raise ValueError(f"unknown distance {distance!r}")
     if n == 1:
         return _allocation(
-            moments, np.ones(1), order=list(moments.assets), linkage=np.empty((0, 4))
+            moments,
+            np.array([limits.invested]),
+            limits=limits,
+            order=list(moments.assets),
+            linkage=np.empty((0, 4)),
         )
     corr = np.clip(cov / np.outer(vol, vol), -1, 1)
     dist = np.sqrt((1 - corr) / 2)
     np.fill_diagonal(dist, 0)
-    condensed = pdist(dist) if distance == "profile" else squareform(dist, checks=False)
-    tree = linkage(condensed, method=linkage_method)
+    condensed = pdist(dist.T)
+    tree = linkage(condensed, method="single")
     order = leaves_list(tree)
 
     def cluster_variance(indices: np.ndarray) -> float:
@@ -234,4 +293,6 @@ def hierarchical_risk_parity(
         w[left] *= share
         w[right] *= 1 - share
         nodes.extend((left, right))
-    return _allocation(moments, w, order=list(moments.assets[order]), linkage=tree)
+    return _allocation(
+        moments, w * limits.invested, limits=limits, order=list(moments.assets[order]), linkage=tree
+    )

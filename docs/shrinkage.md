@@ -2,7 +2,7 @@
 
 [Quick start](../README.md) · [Estimator source](../src/portfolio_opt/_shrinkage.py) · [Reproduce the comparisons](../examples/shrinkage.py)
 
-**Ledoit–Wolf is the default.** A minimum-variance optimizer can put too much weight on directions that happen to look safe in a short sample. Shrinkage reduces the influence of those estimation errors. The choice of target matters. In the [simulations below](#known-covariance), shrinking to a common correlation worked well for assets sharing a market factor. Rotating the same returns changed the ranking.
+**Standalone `estimate` defaults to Ledoit–Wolf.** A pipeline selects its estimator explicitly. A minimum-variance optimizer can put too much weight on directions that happen to look safe in a short sample. Shrinkage reduces the influence of those estimation errors. The choice of target matters. In the [simulations below](#known-covariance), shrinking to a common correlation worked well for assets sharing a market factor. Rotating the same returns changed the ranking.
 
 ```python
 import portfolio_opt as po
@@ -12,15 +12,12 @@ returns = example_returns()
 lw = po.estimate(returns)
 print(lw.covariance_method, lw.shrinkage_intensity)
 
-def allocate(history):
-    fit = po.estimate(history, method="qis", periods_per_year=252)
-    return po.mean_variance(fit)
-
-run = po.walk_forward(returns, allocate, lookback=252, rebalance="monthly")
+pipeline = po.Pipeline("qis", po.MinimumVariance(), covariance=po.Shrinkage("qis"))
+run = po.walk_forward(returns, pipeline, lookback=252, rebalance="monthly")
 print(run.metrics())
 ```
 
-Fit on the history available at each decision. All shrinkage methods use the same arithmetic mean, preserve asset labels and annualize both moments once. Use `periods_per_year=1` for one-period estimates. [Input requirements and units](methods.md#inputs-and-estimates) apply throughout.
+Fit on the history available at each decision. By default the standalone shrinkage methods use the same arithmetic mean, preserve asset labels and annualize both moments once. Use `periods_per_year=1` for one-period estimates. [Input requirements and units](methods.md#inputs-and-estimates) apply throughout.
 
 ## Choosing a method
 
@@ -99,39 +96,11 @@ The constant-correlation target had the smallest error in the market-and-sector 
 
 The Student-t case scales each Gaussian row by $\sqrt{8/\chi^2_{10}}$ with an independent draw per row, keeping the original population covariance. The error difference between experimental OAS and Ledoit–Wolf was about 0.00004, smaller than its paired Monte Carlo standard error of 0.00040. The simulation CSV reports paired differences and standard errors against Ledoit–Wolf for every case.
 
-## Industry backtest
+## Reproduce the simulation
 
-The [ten-industry study](benchmark.md#reproduce-the-study) provides the data and timing conventions. Each method uses 60 trailing monthly returns from the [Kenneth R. French Data Library](https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/Data_Library/det_10_ind_port.html). The same fully invested, long-only minimum-variance strategy rebalances every three months, trades one close later and pays 2.5 basis points per unit of gross turnover. Each row covers 84 decisions and 252 earned months from January 2005 through December 2025.
-
-For each earned month, let $e$ be the realized asset return vector less the trailing mean and $C$ the monthly covariance at the decision. **Loss difference** is the average Gaussian log loss $\tfrac12(\log\det C + e^\top C^{-1}e)$ minus the corresponding sample-covariance loss. Negative values improve on the sample. This scores the entire forecast. Volatility uses realized net portfolio returns. Turnover is annual gross traded value divided by portfolio value. Intensity and largest target weight are averages across decisions.
-
-| Method | Intensity | Loss difference | Annual volatility | Turnover | Top weight |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `sample` | — | 0.000 | 11.894% | 0.799× | 42.8% |
-| `diagonal` | 5.0% | -0.515 | 11.852% | 0.738× | 41.1% |
-| `ledoit_wolf` | 9.4% | -0.559 | 11.800% | 0.608× | 36.6% |
-| `oas` | 6.4% | -0.550 | 11.810% | 0.655× | 38.2% |
-| `oas_extended` | 8.6% | -0.569 | 11.798% | 0.619× | 37.0% |
-| `lw_unknown_mean` | 9.8% | -0.560 | 11.801% | 0.603× | 36.4% |
-| `lw_diagonal` | 8.3% | -0.682 | 11.826% | 0.702× | 40.1% |
-| `lw_constant_correlation` | 52.6% | -0.511 | 11.823% | 0.729× | 43.2% |
-| `lw_constant_covariance` | 17.0% | -0.606 | 11.825% | 0.629× | 37.3% |
-| `lw_single_factor` | 21.2% | -0.458 | 11.790% | 0.724× | 42.2% |
-| `qis` | — | -0.482 | 11.820% | 0.729× | 40.3% |
-| `lis` | — | -0.297 | 11.824% | 0.723× | 40.1% |
-| `gis` | — | -0.421 | 11.822% | 0.726× | 40.2% |
-
-`lw_diagonal` had the lowest forecast loss. `lw_single_factor` had the lowest realized portfolio volatility, about one basis point below the default, with higher turnover and concentration. These are small historical differences on one universe. There is no test here that establishes a persistent winner.
-
-## Reproduction and checks
-
-```bash
+```sh
 python -m examples.shrinkage
-python -m examples.shrinkage --industry
 python -m examples.shrinkage_chart
-python -m pytest -q
 ```
 
-The first command runs offline. The second also reads the industry cache, downloading it if absent. The [script](../examples/shrinkage.py) writes `results/shrinkage_simulation.csv` and, with `--industry`, `results/shrinkage_industry.csv`. The [chart script](../examples/shrinkage_chart.py) reads the simulation CSV and writes `results/shrinkage.png` with the optional `examples` dependencies. The data fingerprint and environment for the tables match the [original benchmark](benchmark.md#reproduce-the-study). Underlying returns stay out of Git.
-
-The [regression tests](../tests/test_shrinkage.py) check the default Ledoit–Wolf estimate directly from observation outer products. They include reference matrices for four structured targets and all three inverse estimators, including QIS on a wide panel. They check the OAS extension against its iterative formula, target weights, asset permutations, rank restrictions and annualization. [Example tests](../tests/test_shrinkage_example.py) independently score the holding periods with SciPy.
+The first command runs offline and writes `results/shrinkage_simulation.csv`. The second uses the reporting extra to render `results/shrinkage.png`. The [regression tests](../tests/test_shrinkage.py) check linear and nonlinear targets, OAS corrections, equivariance, rank and annualization. The [historical comparison](benchmark.md) used the earlier accounting engine.

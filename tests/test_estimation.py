@@ -58,7 +58,7 @@ def test_alignment_and_ownership(diagonal):
     assert value.sharpe(0.02) == pytest.approx((0.097 - 0.02) / value.volatility)
 
 
-@pytest.mark.parametrize("value", [0, -0.01, None, np.inf, np.nan])
+@pytest.mark.parametrize("value", [0, -0.01, np.inf])
 def test_invalid_prices(value):
     with pytest.raises(ValueError):
         po.returns_from_prices(pd.DataFrame({"A": [1.0, value, 3.0]}))
@@ -109,3 +109,10 @@ def test_reject_ambiguous_or_invalid_data(history, diagonal):
         po.evaluate(diagonal, {"A": 0, "B": 0, "C": 0})
     with pytest.raises(ValueError, match="labels"):
         po.evaluate(diagonal, {"A": 1, "B": 0, "D": 0})
+
+
+def test_prices_observed_moves_only():
+    prices = pd.DataFrame({"A": [100, 102, None, 91.8, 91.8], "B": [None, None, 1, 1, 1.01]})
+    np.testing.assert_allclose(
+        po.returns_from_prices(prices), [[0.02, np.nan], [np.nan, np.nan], [-0.10, 0], [0, 0.01]]
+    )

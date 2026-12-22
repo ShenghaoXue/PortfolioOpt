@@ -7,11 +7,24 @@ import numpy as np
 import pandas as pd
 
 Vector = pd.Series | Mapping[str, float]
-Bound = float | Vector
+
+# Pandas 3.1 made exact round-trip decoding the default and deprecated the flag.
+CSV_OPTIONS = (
+    {"float_precision": "round_trip"}
+    if tuple(int(n) for n in pd.__version__.split(".")[:2]) < (3, 1)
+    else {}
+)
 
 
 class OptimizationError(RuntimeError):
     """No numerically reliable allocation was found."""
+
+    def __init__(
+        self, message: str, *, check: str = "allocation", solver_status: str | None = None
+    ):
+        super().__init__(message)
+        self.check = check
+        self.solver_status = solver_status
 
 
 def scalar(value: float, name: str, *, minimum: float | None = None) -> float:
@@ -77,11 +90,11 @@ def align(values: Vector, assets: pd.Index, name: str, *, fill: float | None = N
     return numeric(values.reindex(assets, fill_value=fill), name)
 
 
-def weights(values: Vector, assets: pd.Index, name: str, *, long_only: bool = False) -> np.ndarray:
+def weights(values: Vector, assets: pd.Index, name: str) -> np.ndarray:
     w = align(values, assets, name)
     if not np.isclose(w.sum(), 1.0, atol=1e-7, rtol=0):
         raise ValueError(f"{name} must sum to one")
-    if long_only and w.min() < 0:
+    if w.min() < 0:
         raise ValueError(f"{name} must be nonnegative")
     return w
 

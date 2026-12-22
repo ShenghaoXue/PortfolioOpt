@@ -1,157 +1,82 @@
 # PortfolioOpt
 
-Build and compare portfolios from a pandas return panel. Choose a risk model, estimate expected returns or express investor views, then solve for labeled weights. The same allocation objects work in a rolling backtest.
+Build long-only portfolios from adjusted closes or historical simple returns. Compare named strategies with equal weighting, inspect the fills behind a result and replay the plan under a new name.
 
-[Methods and assumptions](docs/methods.md) · [Covariance shrinkage](docs/shrinkage.md) · [Historical comparison](docs/benchmark.md) · [Offline example](examples/quickstart.py)
+[Experiment guide](docs/workflow.md) · [Methods and numerical checks](docs/methods.md) · [Covariance estimators](docs/shrinkage.md)
 
 ## Install and try it
 
-Use Python 3.11 or newer. From the repository root, create an environment and run the self-contained example.
+Python 3.11 or newer is required. The reporting extra adds plots. The examples extra includes plotting and the optional ETF download.
 
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
+```sh
+python -m pip install "portfolio-opt[reporting] @ git+https://github.com/ShenghaoXue/PortfolioOpt.git"
+```
+
+From a repository checkout, the following example uses a synthetic price CSV and needs no network access after installation. Choose a fresh name for each run.
+
+```sh
 python -m pip install -e ".[dev,examples]"
 python -m examples.quickstart
-python -m pytest -q
+portfolio-opt validate examples/monthly.json
+portfolio-opt run examples/monthly.json
+portfolio-opt show outputs/monthly_risk
+portfolio-opt run outputs/monthly_risk --name monthly_risk_v2 --buy-bps 5 --sell-bps 8
+portfolio-opt compare outputs/monthly_risk outputs/monthly_risk_v2
 ```
 
-For a library-only installation, use `python -m pip install .`. The demo generates simulated returns locally. The optional industry comparisons use a [cached download](examples/industry_data.py).
+## Python
 
-## Construct a portfolio
-
-The examples below run in order from the repository root. Replace `example_returns()` with your own DataFrame. Use dates in ascending order, unique asset names, and simple decimal returns such as `0.01` for 1%. Resolve missing prices and align trading calendars before fitting.
+The two equity holdings together must account for 20% to 60% of total target wealth. The remaining risky weight goes to bonds. Cash is fixed at 10% and earns an annual effective rate of 2%.
 
 ```python
-import pandas as pd
 import portfolio_opt as po
-from examples.quickstart import example_returns
 
-returns = example_returns()
-moments = po.estimate(returns, periods_per_year=252, method="ledoit_wolf")
-limits = po.Constraints(
-    upper=0.60,
-    exposures=(po.Exposure.group(["US", "International"], lower=0.20, upper=0.70),),
+strategy = po.Pipeline(
+    name="risk_budget",
+    covariance=po.LedoitWolf(),
+    allocation=po.RiskParity(budget=po.EqualBudget()),
+    cash=po.FixedCash(weight=0.10, annual_rate=0.02),
+    constraints=po.Constraints(
+        class_bounds={"Equity": {"lower": 0.20, "upper": 0.60}},
+    ),
 )
-gmv = po.mean_variance(moments, constraints=limits)
-rp = po.risk_parity(moments)
-hrp = po.hierarchical_risk_parity(moments)
-print(pd.DataFrame({"Minimum variance": gmv.weights, "RP": rp.weights, "HRP": hrp.weights}))
-print(rp.risk_contributions)
-```
-
-Every `Allocation` includes `weights`, annual `expected_return` and `volatility`, fractional volatility contributions, and method-specific `diagnostics`. Inputs align by asset name. Forecasts use arithmetic annualization. Use `periods_per_year=12` for monthly returns. To supply forecasts directly, construct `po.Moments(annual_mean, annual_covariance, periods_per_year=12)` from a Series and a square DataFrame.
-
-## Choose a method
-
-| Purpose | Entry point |
-| --- | --- |
-| Convert aligned adjusted prices | `returns_from_prices(prices)` |
-| Estimate risk | `estimate(returns, method=...)` with `sample`, `ewma`, or [linear and nonlinear shrinkage](docs/shrinkage.md) including `ledoit_wolf`, `oas` and `qis` |
-| Mean-variance optimization (MVO) | `mean_variance(moments, objective)` with `min_variance`, `max_sharpe`, `utility` or `max_return` |
-| Trace the efficient frontier | `efficient_frontier(moments, points=20)` |
-| Control mean estimation risk | `mean_variance(moments, "utility", mean_uncertainty=...)` |
-| Risk parity (RP) and custom budgets | `risk_parity(moments, budgets=...)` |
-| Hierarchical risk parity (HRP) | `hierarchical_risk_parity(moments, linkage_method="single")` |
-| Downside and kurtosis-based asset parity (KRP) | `scenario_risk_parity(returns, measure="downside")` or `measure="fourth_moment"` |
-| PCA volatility budgets | `pca_risk_parity(returns)` |
-| Kurtosis-based factor risk parity (KFRP) | `kurtosis_factor_risk_parity(returns, n_components=3)` or supply `loadings` or `factor_returns` |
-| Black–Litterman (BL) | `black_litterman(moments, market_weights, views)` |
-| Hierarchical Gaussian and Student-t MCMC, plus a conjugate baseline | `sample_posterior(returns, model=...)` |
-| Tail risk and scenario decisions | `minimum_cvar(returns)` and `scenario_utility(returns)` |
-| Benchmarks and implementation | `equal_weight`, `inverse_volatility`, `maximum_diversification`, `minimum_tracking_error`, `evaluate` |
-| Historical evaluation and portfolio insurance | `walk_forward`, `backtest`, `cppi_sleeve` |
-
-## Choose a covariance estimator
-
-`po.estimate(returns)` uses **Ledoit–Wolf**. It estimates how far to pull the covariance toward a common variance and zero correlations. Use `lw_constant_correlation` to keep individual variances and shrink correlations toward their average. Quadratic inverse shrinkage (`qis`) adjusts each eigenvalue separately and works even when assets outnumber observations.
-
-```python
-for method in ("ledoit_wolf", "lw_constant_correlation", "qis"):
-    fitted = po.estimate(returns, method=method)
-    portfolio = po.mean_variance(fitted)
-    print(method, fitted.shrinkage_intensity, portfolio.volatility)
-```
-
-The intensity is the weight on the linear target. QIS has no single weight and reports `None`. See the [estimator guide and comparisons](docs/shrinkage.md) for target choices, normalization and rank requirements. Run `python -m examples.shrinkage` for an offline simulation or add `--industry` for the ten-industry backtest.
-
-## Budget fourth-moment risk across factors
-
-KRP assigns risk budgets to assets. [KFRP](docs/methods.md#kurtosis-based-factor-risk-parity) assigns them to factors and returns tradable asset weights. Choose one factor model per call.
-
-```python
-from examples.quickstart import example_loadings
-
-# Fit the first three principal components on this return window.
-pca = po.kurtosis_factor_risk_parity(returns, n_components=3, max_weight=0.40)
-
-# Supply known asset-by-factor exposures and target shares by factor name.
-kfrp = po.kurtosis_factor_risk_parity(
-    returns, loadings=example_loadings(),
-    budgets={"Equity": 0.40, "Rates": 0.35, "Commodities": 0.25},
+study = po.Experiment(
+    name="monthly_python",
+    prices="examples/prices.csv",
+    asset_classes={"A": "Equity", "B": "Equity", "C": "Bonds"},
+    pipelines=[strategy],
+    training=po.Rolling(252),
+    rebalance="monthly",
+    rebalance_timing="next_period_start",
 )
-print(kfrp.weights)
-for result in (pca, kfrp):
-    d = result.diagnostics
-    print(pd.DataFrame({"Target": d["factor_budgets"], "Actual": d["factor_risk_shares"]}))
-    print("Residual share", d["idiosyncratic_risk_share"], "Largest gap", d["max_budget_error"])
+ready = study.validate()
+print(ready.skipped)
+result = study.run()
+print(result.performance)
+print(result.strategies["risk_budget"].fills.head())
+
+saved = po.load_experiment("outputs/monthly_python")
+variant = saved.replay("monthly_python_v2")
+variant.buy_bps = 5
+comparison = po.compare_experiments(saved, variant.run())
+print(comparison.performance)
 ```
 
-With observed factor returns, use `factor_returns=factors` to estimate loadings by regression. In a rolling strategy, pass `factor_returns=factors.loc[history.index]` with each history window. Budgets default to equal shares of total fourth-moment risk. The signed residual completes the attribution. Exact parity can be infeasible under the asset limits.
+Supply exactly one of `prices` or `returns`, as a date-indexed DataFrame or a wide CSV with a date column first. Use decimals for returns. A 252-return window needs 253 complete closes or 252 supplied returns. The first supplied return counts. For an in-memory experiment, pass `prices=closes` or `returns=panel` again to `saved.replay`. Loading saved tables needs no market file.
 
-## Express views and account for estimation uncertainty
+## Read a result
 
-Use annual **total returns** for absolute views. Relative views are annual differences. Here the benchmark, risk-free rate, spread and confidences are illustrative.
+The report shows total return, annualized return, annualized volatility, annualized one-way turnover, Sharpe and Calmar over the common dates of successful strategies and the benchmark. The manifest gives the dates, input fingerprint, rates, solver diagnostics, warnings and reasons for undefined ratios. Failed or skipped strategies remain available for inspection. The comparison never ranks them.
 
-```python
-benchmark = {"US": 0.40, "International": 0.20, "Bonds": 0.30, "Gold": 0.10}
-views = {
-    "spread": po.View.relative("International", "US", 0.015, confidence=0.5),
-    "income": po.View.absolute("Bonds", 0.035, confidence=0.7),
-}
-bl = po.black_litterman(moments, benchmark, views, risk_free_rate=0.02)
-print(bl.prior, bl.posterior.expected_returns, bl.allocate(constraints=limits).weights)
+- `result.strategies[name]` and `result.benchmark` expose the same nine ledgers. Use `.daily` for performance indexed by session, `.targets` for weights by information cutoff, or `.tables["fills"]` for individual trades.
+- `outputs/<name>/summary/` contains performance, risk and turnover CSVs and, with the reporting extra, wealth, drawdown and target allocation plots.
+- The experiment directory is private working data. Keep it local. Reports use CSV, JSON and PNG. The raw market panel is never copied into the report.
 
-posterior = po.sample_posterior(returns, model="student_t", seed=42)
-print(posterior.diagnostics)
-print(posterior.mean_intervals())
-bayes = po.mean_variance(posterior.predictive, "utility", risk_aversion=4, constraints=limits)
-tail = po.minimum_cvar(posterior.predictive_returns, confidence=0.95, constraints=limits)
-print(bayes.weights, tail.weights)
-```
+**Timing and look-ahead.** The outgoing portfolio earns the execution session's return. Trades settle at that close after a minimum one-session lag. A missing holding exits at its next observed value, or at its last mark if no observation follows. The future observation used for a suspension can affect wealth and purchases before reopening. Extending the panel may turn a delisting into a suspension. Each report discloses its panel end.
 
-Inspect chain diagnostics before interpreting estimates. `model="hierarchical"` uses Gaussian innovations, `"student_t"` gives outliers their own latent precisions, and `"niw"` samples an analytically tractable normal–inverse-Wishart posterior. See [Bayesian assumptions](docs/methods.md#bayesian-models) for units, priors, and memory use.
+## Other ways to use the package
 
-## Apply limits and backtest
-
-Portfolios are fully invested and long-only by default. The convex optimizers accept named weight bounds, exposure limits, gross leverage, turnover and benchmark tracking error. Return floors and volatility ceilings are annual. RP with binding limits and PCA budgets can deviate from the requested shares. Inspect `diagnostics["max_budget_error"]`. To apply limits to a target such as HRP, use `minimum_tracking_error(moments, hrp.weights, constraints=limits)` and inspect the resulting active risk.
-
-```python
-budget = {"US": 0.25, "International": 0.25, "Bonds": 0.40, "Gold": 0.10}
-
-def allocate(history):
-    forecasts = po.estimate(history, method="diagonal", shrinkage=0.05)
-    return po.risk_parity(forecasts, budgets=budget)
-
-run = po.walk_forward(
-    returns, allocate, lookback=252, rebalance="monthly",
-    execution_lag=1, transaction_cost_bps=2.5,
-)
-print(run.metrics())
-print(run.targets.tail())
-```
-
-The default lag places each trade at the next observation's close. New weights start earning returns in the following period. Holdings drift between rebalances. Fees apply to the full absolute change in instrument weights, including initial purchases. See [execution conventions](docs/methods.md#execution-and-metrics).
-
-## Reproduce the historical comparison
-
-```bash
-python -m examples.compare
-python -m examples.chart
-```
-
-The comparison evaluates 18 configurations using the [Kenneth R. French Data Library](https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/data_library.html). The archive stays in `.cache/`. The scripts write aggregate metrics, diagnostics, risk-budget errors and a chart to `results/`. Both directories are ignored by Git. Follow the provider's usage terms and keep the underlying data private.
-
-[![Historical results for 18 portfolios, ordered by realized volatility](docs/comparison.png)](docs/benchmark.md)
-
-The [study notes](docs/benchmark.md) explain the estimation windows, illustrative views, concentration, and limits of interpreting this historical sample.
+- Run `python -m examples.etf_prices` to download a [version-pinned Yahoo Finance snapshot](https://github.com/manisahni/marketdata/tree/2fb2b903b2f3f4414a8f98a0a2a6088293d21dfb). The example checks its SHA-256 digest, selects daily adjusted closes for SPY, EFA and IEF from 2021 through 2025, saves `inputs/etfs.csv` and runs a monthly experiment. Use `--reuse --name etfs_again` to reuse your local file. See the [upstream data-use notice](https://pypi.org/project/yfinance/).
+- Use `po.notebook_pipeline("ARP_STD", pca=True, lower=0, upper=0.06)` to construct a named risk-budget rule. The [18 paired presets](docs/methods.md#paired-allocation-rules) include explicit asset and PCA paths.
+- To compute a single allocation, use `po.risk_parity(po.estimate(returns, method="ledoit_wolf"))`. Standalone functions validate their own labeled inputs and return forecasts or allocations without writing files.
+- Run `python -m pytest -q` and `ruff check .` for the offline verification suite. The [archived industry study](docs/benchmark.md) records earlier accounting conventions.

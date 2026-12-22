@@ -48,14 +48,10 @@ def test_return_volatility_and_frontier(diagonal):
 def test_feasible_intersection_and_label_alignment(diagonal, objective):
     previous = pd.Series({"B": 0.2, "A": 0.5, "C": 0.3})
     limits = po.Constraints(
-        lower={"B": 0.12},
-        upper={"A": 0.48},
-        exposures=(
-            po.Exposure.group(["B", "C"], upper=0.65),
-            po.Exposure({"C": 1, "B": -1}, lower=-0.3),
-        ),
+        asset_classes={"A": "Bonds", "B": "Stocks", "C": "Stocks"},
+        class_bounds={"Bonds": {"lower": 0.35, "upper": 0.48}},
         previous=previous,
-        max_turnover=0.20,
+        max_turnover=0.10,
         benchmark=previous,
         max_tracking_error=0.02,
     )
@@ -65,21 +61,21 @@ def test_feasible_intersection_and_label_alignment(diagonal, objective):
     w = result.weights
     delta = (w - previous).reindex(diagonal.assets)
     assert 0.35 - 1e-7 <= w.A <= 0.48 + 1e-7
-    assert w.B >= 0.12 - 1e-7 and w.C - w.B >= -0.30 - 1e-7
+    assert w.min() >= 0
     assert result.volatility <= 0.15 + 1e-7 and result.expected_return >= 0.075 - 1e-7
     assert delta.abs().sum() <= 0.20 + 1e-7
     assert np.sqrt(delta @ diagonal.covariance @ delta) <= 0.02 + 1e-7
 
 
-def test_gross_exposure_and_tracking(diagonal):
-    short = po.Constraints(lower=-0.5, upper=1.5, max_gross=1.4)
-    leveraged = po.mean_variance(diagonal, "max_return", constraints=short)
-    np.testing.assert_allclose(leveraged.weights, [-0.2, 0, 1.2], atol=1e-7)
-    monitor = po.minimum_tracking_error(
-        diagonal, leveraged.weights, constraints=po.Constraints(upper=0.6)
+def test_constrained_tracking(diagonal):
+    reference = pd.Series({"A": 0.0, "B": 0.0, "C": 1.0})
+    limits = po.Constraints(
+        asset_classes={"A": "Bonds", "B": "Stocks", "C": "Stocks"},
+        class_bounds={"Stocks": {"upper": 0.6}},
     )
-    delta = leveraged.weights - monitor.weights
-    assert monitor.weights.C == pytest.approx(0.6, abs=1e-7)
+    monitor = po.minimum_tracking_error(diagonal, reference, constraints=limits)
+    delta = reference - monitor.weights
+    assert monitor.weights.B + monitor.weights.C == pytest.approx(0.6, abs=1e-7)
     assert monitor.diagnostics["tracking_error"] == pytest.approx(
         np.sqrt(delta @ diagonal.covariance @ delta)
     )
@@ -125,17 +121,15 @@ def test_no_silent_fallback(diagonal):
     with pytest.raises(po.OptimizationError, match="positive"):
         po.mean_variance(diagonal, "max_sharpe", risk_free_rate=0.2)
     for limits in [
-        po.Constraints(upper=0.30),
-        po.Constraints(max_gross=0.8),
+        po.Constraints(class_bounds={"unmapped": {"upper": 0.30}}),
         po.Constraints(max_turnover=0.1),
         po.Constraints(max_tracking_error=0.1),
-        po.Constraints(exposures=(po.Exposure({"Z": 1}, upper=1),)),
-        po.Constraints(exposures=(po.Exposure({"A": 1}),)),
     ]:
         with pytest.raises(ValueError):
             po.mean_variance(diagonal, constraints=limits)
-    with pytest.raises(ValueError):
-        po.Exposure.group(["A", "A"], lower=0.1)
+    for forbidden in ["lower", "upper", "industry_bounds", "group_bounds", "exposures"]:
+        with pytest.raises(TypeError):
+            po.Constraints(**{forbidden: 0.3})
     with pytest.raises(ValueError):
         po.mean_variance(diagonal, "max_sharpe", l2=1)
     with pytest.raises(ValueError):
@@ -154,7 +148,13 @@ def test_sharpe_rejects_unbounded_ratio_but_accepts_duplicates():
         po.mean_variance(risky, "max_sharpe", risk_free_rate=0.02)
     # A binding cap excludes the riskless corner.
     bounded = po.mean_variance(
-        risky, "max_sharpe", risk_free_rate=0.02, constraints=po.Constraints(upper=0.8)
+        risky,
+        "max_sharpe",
+        risk_free_rate=0.02,
+        constraints=po.Constraints(
+            asset_classes={"Cash": "Bills", "Fund": "Equity"},
+            class_bounds={"Bills": {"upper": 0.8}},
+        ),
     )
     np.testing.assert_allclose(bounded.weights, [0.8, 0.2], atol=1e-6)
     identical = po.Moments(mu, pd.DataFrame(0.01, index=names, columns=names))

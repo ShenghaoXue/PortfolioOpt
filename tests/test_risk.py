@@ -1,8 +1,6 @@
 import numpy as np
 import pandas as pd
 import pytest
-from scipy.cluster.hierarchy import linkage
-from scipy.spatial.distance import pdist, squareform
 
 import portfolio_opt as po
 
@@ -15,7 +13,14 @@ def test_diagonal_budgets_and_zero_assets(diagonal):
     b = po.risk_parity(diagonal, budgets)
     np.testing.assert_allclose(b.weights, [0.5, 0.5, 0], atol=1e-9)
     np.testing.assert_allclose(b.risk_contributions, [0.2, 0.8, 0], atol=1e-9)
-    capped = po.risk_parity(diagonal, budgets, constraints=po.Constraints(upper={"A": 0.3}))
+    capped = po.risk_parity(
+        diagonal,
+        budgets,
+        constraints=po.Constraints(
+            asset_classes={"A": "Bonds", "B": "Equity", "C": "Equity"},
+            class_bounds={"Bonds": {"upper": 0.3}},
+        ),
+    )
     np.testing.assert_allclose(capped.weights, [0.3, 0.7, 0], atol=2e-6)
     assert capped.diagnostics["max_budget_error"] > 0.1
 
@@ -77,19 +82,38 @@ def test_hrp_two_cluster_example():
     np.testing.assert_allclose(result.weights, expected, atol=1e-10)
 
 
-@pytest.mark.parametrize("mode", ["correlation", "profile"])
-def test_hrp_distance_conventions(history, mode):
-    result = po.hierarchical_risk_parity(po.estimate(history, method="sample"), distance=mode)
-    distance = np.sqrt((1 - history.corr().to_numpy()) / 2)
-    condensed = squareform(distance, checks=False) if mode == "correlation" else pdist(distance)
-    np.testing.assert_allclose(result.diagnostics["linkage"], linkage(condensed, "single"))
-    assert set(result.diagnostics["order"]) == set(history.columns)
+def test_hrp_profile_distance_selects_ac():
+    names = list("ABCD")
+    cov = pd.DataFrame(
+        [
+            [1, -0.29, 0.16, -0.36],
+            [-0.29, 1, 0.17, -0.51],
+            [0.16, 0.17, 1, 0.08],
+            [-0.36, -0.51, 0.08, 1],
+        ],
+        index=names,
+        columns=names,
+    )
+    result = po.hierarchical_risk_parity(po.Moments(pd.Series(0.0, index=names), cov))
+    assert set(result.diagnostics["linkage"][0, :2]) == {0, 2}
+    np.testing.assert_allclose(
+        result.weights, [0.14848485, 0.35151515, 0.14848485, 0.35151515], atol=1e-8
+    )
 
 
 def test_pca_map_risk_and_bounds(history):
     budget = pd.Series([0.15, 0.35, 0.35, 0.15], index=history.columns)
-    result = po.pca_risk_parity(history, budget, max_weight=0.35)
-    assert result.weights.max() <= 0.35 + 1e-8
+    limits = po.Constraints(
+        asset_classes={
+            "Growth": "Equity",
+            "Value": "Equity",
+            "Credit": "Bonds",
+            "Gold": "Commodity",
+        },
+        class_bounds={"Equity": {"upper": 0.35}},
+    )
+    result = po.pca_risk_parity(history, budget, constraints=limits)
+    assert result.weights.iloc[:2].sum() <= 0.35 + 1e-8
     assert result.weights.min() >= -1e-8
     v = result.diagnostics["loadings"].to_numpy()
     np.testing.assert_allclose(v.T @ v, np.eye(4), atol=1e-10)
@@ -104,8 +128,6 @@ def test_pca_map_risk_and_bounds(history):
     )
     gap = abs(result.diagnostics["factor_risk_shares"] - result.diagnostics["factor_budgets"]).max()
     assert result.diagnostics["max_budget_error"] == pytest.approx(gap)
-    exact = po.pca_risk_parity(history, max_weight=0.25)
-    np.testing.assert_allclose(exact.weights, 0.25)
 
 
 def test_reject_undefined_risk(history, diagonal):
@@ -119,15 +141,15 @@ def test_reject_undefined_risk(history, diagonal):
         po.pca_risk_parity(history.iloc[:3])
     with pytest.raises(ValueError):
         po.pca_risk_parity(history.assign(copy=history.Gold))
-    with pytest.raises(ValueError):
+    with pytest.raises(TypeError):
         po.pca_risk_parity(history, max_weight=0.20)
     constant = po.estimate(history.assign(Cash=0), method="sample")
     for strategy in [po.risk_parity, po.inverse_volatility, po.hierarchical_risk_parity]:
         with pytest.raises(ValueError):
             strategy(constant)
-    with pytest.raises(ValueError):
+    with pytest.raises(TypeError):
         po.hierarchical_risk_parity(diagonal, distance="invalid")
-    with pytest.raises(ValueError):
+    with pytest.raises(TypeError):
         po.hierarchical_risk_parity(diagonal, linkage_method="invalid")
 
 

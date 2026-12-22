@@ -14,7 +14,13 @@ def test_no_views_reverse_optimization(diagonal):
     np.testing.assert_allclose(bl.allocate().weights, market.reindex(diagonal.assets), atol=2e-7)
     assert bl.pick_matrix.shape == (0, 3)
     assert (
-        bl.allocate(predictive=True, constraints=po.Constraints(upper=0.5)).weights.max()
+        bl.allocate(
+            predictive=True,
+            constraints=po.Constraints(
+                asset_classes={"A": "Stocks", "B": "Bonds", "C": "Stocks"},
+                class_bounds={"Bonds": {"upper": 0.5}},
+            ),
+        ).weights.max()
         <= 0.5000001
     )
 

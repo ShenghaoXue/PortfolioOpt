@@ -8,7 +8,7 @@ import pandas as pd
 
 from ._validation import Vector, align, covariance_array, labels, positive, scalar, weights
 from .constraints import Constraints
-from .estimation import Moments
+from .estimation import Moments, _moments
 from .optimization import mean_variance
 from .result import Allocation
 
@@ -78,18 +78,29 @@ def black_litterman(
     Alternatively supply a labeled view-error covariance, omitting confidences.
     Only the covariance of the input moments is used.
     """
+    inputs = _prepare_views(
+        moments.assets, market_weights, views, prior, risk_aversion, risk_free_rate, tau, omega
+    )
+    return _condition(moments.covariance.to_numpy(), moments.periods_per_year, **inputs)
+
+
+def _prepare_views(
+    assets: pd.Index,
+    market_weights: Vector | None,
+    views: Mapping[str, View] | None,
+    prior: Vector | None,
+    risk_aversion: float,
+    risk_free_rate: float,
+    tau: float,
+    omega: pd.DataFrame | None,
+) -> dict:
     if (market_weights is None) == (prior is None):
         raise ValueError("supply exactly one of market_weights or prior")
     delta = positive(risk_aversion, "risk_aversion")
     rf = scalar(risk_free_rate, "risk_free_rate")
-    assets = moments.assets
-    cov = moments.covariance.to_numpy()
-    prior_cov = positive(tau, "tau") * cov
-    if market_weights is not None:
-        market = weights(market_weights, assets, "market_weights", long_only=True)
-        pi = rf + delta * (cov @ market)
-    else:
-        pi = align(prior, assets, "prior")
+    tau = positive(tau, "tau")
+    market = None if market_weights is None else weights(market_weights, assets, "market_weights")
+    pi = None if prior is None else align(prior, assets, "prior")
     named_views = views or {}
     if named_views:
         labels(pd.Index(named_views), "views")
@@ -105,8 +116,7 @@ def black_litterman(
                 raise ValueError("confidence must lie in [0, 1]")
             if c == 0:
                 continue
-            variance = max(0.0, float(row @ prior_cov @ row))
-            noise.append(variance * (1 - c) / c)
+            noise.append((1 - c) / c)
         elif view.confidence is not None:
             raise ValueError("specify confidence or omega, not both")
         rows.append(row)
@@ -117,8 +127,44 @@ def black_litterman(
     index = pd.Index(names)
     if omega is not None and not names:
         raise ValueError("omega requires views")
-    errors = np.diag(noise) if omega is None else covariance_array(omega, index, "omega")
-    if names:
+    errors = None if omega is None else covariance_array(omega, index, "omega")
+    return dict(
+        assets=assets,
+        index=index,
+        market=market,
+        pi=pi,
+        delta=delta,
+        rf=rf,
+        tau=tau,
+        p=p,
+        q=np.asarray(q),
+        errors=errors,
+        noise=np.asarray(noise),
+    )
+
+
+def _condition(
+    cov: np.ndarray,
+    annual: int,
+    *,
+    assets: pd.Index,
+    index: pd.Index,
+    market: np.ndarray | None,
+    pi: np.ndarray | None,
+    delta: float,
+    rf: float,
+    tau: float,
+    p: np.ndarray,
+    q: np.ndarray,
+    errors: np.ndarray | None,
+    noise: np.ndarray,
+) -> BlackLittermanResult:
+    prior_cov = tau * cov
+    if market is not None:
+        pi = rf + delta * (cov @ market)
+    if errors is None:
+        errors = np.diag(np.maximum((p @ prior_cov * p).sum(axis=1), 0) * noise)
+    if len(index):
         cross = prior_cov @ p.T
         system = p @ cross + errors
         surprise = np.asarray(q) - p @ pi
@@ -135,12 +181,11 @@ def black_litterman(
         conditional = residual @ prior_cov @ residual.T + gain @ errors @ gain.T
     else:
         mean, conditional = pi.copy(), prior_cov
-    mean = pd.Series(mean, index=assets)
     uncertainty = pd.DataFrame((conditional + conditional.T) / 2, index=assets, columns=assets)
     return BlackLittermanResult(
         prior=pd.Series(pi, index=assets, name="prior"),
-        posterior=Moments(mean, moments.covariance, moments.periods_per_year),
-        predictive=Moments(mean, moments.covariance + uncertainty, moments.periods_per_year),
+        posterior=_moments(assets, mean, cov, annual),
+        predictive=_moments(assets, mean, cov + uncertainty.to_numpy(), annual),
         mean_covariance=uncertainty,
         pick_matrix=pd.DataFrame(p, index=index, columns=assets),
         view_returns=pd.Series(q, index=index, name="view", dtype=float),

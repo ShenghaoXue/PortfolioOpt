@@ -1,170 +1,581 @@
-"""Rolling estimation and close-to-close accounting with explicit execution timing."""
+"""One chronological close-to-close ledger for pipelines, targets and the benchmark."""
 
-from collections.abc import Callable
+import warnings
 from dataclasses import dataclass
-from typing import Literal
+from math import fsum
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from ._validation import Vector, integer, observations, scalar, weights
-from .result import Allocation
+from ._validation import OptimizationError, Vector, integer, observations
+from .components import EqualWeight, Pipeline, Rolling
+from .configuration import pipeline_config
+from .constraints import TOL, _Limits
+from .dispatch import FitContext, _allocate
+from .experiment import (
+    Experiment,
+    PreparedPipeline,
+    _initial,
+    _opening_values,
+)
+from .market import Market, Window, _market, _prepare_exits, _shortened
+from .pipeline import Decision, _resolve
+from .result import StrategyResult, _Recorder
 
-Frequency = int | Literal["monthly", "quarterly", "yearly"]
-Strategy = Callable[[pd.DataFrame], Allocation | Vector]
+BacktestResult = StrategyResult
 
 
 @dataclass(frozen=True)
-class BacktestResult:
-    """Signals, close-of-day trades, start-of-period holdings and realized performance."""
+class _Target:
+    cutoff: int
+    weights: np.ndarray
+    cash_weight: float
+    planned: float
 
-    daily: pd.DataFrame
-    held_weights: pd.DataFrame
-    targets: pd.DataFrame
-    trades: pd.DataFrame
 
-    def metrics(self, *, periods_per_year: int = 252, risk_free_rate: float = 0.0) -> pd.Series:
-        """Performance over invested observations, including the first purchase."""
-        annual = integer(periods_per_year, "periods_per_year")
-        rf = scalar(risk_free_rate, "risk_free_rate")
-        r = self.daily["net_return"]
-        years = len(r) / annual
-        wealth = self.daily["net_nav"].iloc[-1]
-        vol = float(r.std(ddof=1) * np.sqrt(annual))
-        return pd.Series(
-            {
-                "observations": len(r),
-                "total_return": wealth - 1,
-                "cagr": wealth ** (1 / years) - 1,
-                "annual_volatility": vol,
-                "sharpe": (annual * r.mean() - rf) / vol if vol > 0 else np.nan,
-                "max_drawdown": self.daily["drawdown"].min(),
-                "annual_turnover": self.daily["turnover"].sum() / years,
-                "sum_cost_rates": self.daily["transaction_cost"].sum(),
-            }
+@dataclass
+class _Account:
+    values: np.ndarray
+    quantity: np.ndarray
+    cash: float
+    gross: float
+    peak: float
+    strategic: bool = False
+
+    @property
+    def wealth(self):
+        return fsum(self.values) + self.cash
+
+
+def _settle(
+    values: np.ndarray,
+    wealth: float,
+    target: np.ndarray,
+    buy: float,
+    sell: float,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Solve W_post + fees(W_post * target - marked) = W_pre.
+
+    The left side is continuous piecewise linear and strictly increasing.
+    Recompute its active buy/sell sets until they agree with the root.
+    """
+    after = wealth
+    low, high = 0.0, wealth
+    for _ in range(80):
+        delta = after * target - values
+        costs = np.where(delta > 0, buy * delta, -sell * delta)
+        error = after + costs.sum() - wealth
+        if abs(error) <= wealth * 2e-15:
+            break
+        if error > 0:
+            high = after
+        else:
+            low = after
+        slope = 1.0 + np.where(delta > 0, buy * target, -sell * target).sum()
+        candidate = after - error / slope
+        after = candidate if low < candidate < high else (low + high) / 2
+    else:
+        raise OptimizationError("fee-adjusted settlement did not converge")
+    # Equal weights can differ by a few ulps after a mark. A mandatory exit
+    # (target exactly zero) must still sell its entire position.
+    dust = np.abs(delta) <= 8 * np.finfo(float).eps * np.maximum(values, after * target)
+    delta[dust] = 0
+    costs[dust] = 0
+    return delta, costs, float(after)
+
+
+def _execution(
+    market: Market,
+    t: int,
+    account: _Account,
+    target: _Target,
+    buy_rate: float,
+    sell_rate: float,
+    records: _Recorder,
+) -> tuple[float, float, float, float]:
+    wealth = account.wealth
+    delta, costs, after = _settle(account.values, wealth, target.weights, buy_rate, sell_rate)
+    sell = np.flatnonzero(delta < 0)
+    buy = np.flatnonzero(delta > 0)
+    idx = np.concatenate((sell, buy))
+    sales = float(-delta[sell].sum())
+    purchases = float(delta[buy].sum())
+    fees = float(costs.sum())
+    actual = (sales + purchases) / (2 * wealth)
+    date, decision_date = market.dates[t], market.dates[target.cutoff]
+    if idx.size:
+        sources = np.full(len(market.assets), t, dtype=int)
+        if t in market.exits:
+            exits = market.exits[t]
+            sources[exits.assets] = exits.sources
+        # A negative source denotes the initial marked value supplied for
+        # a return series with no observations anywhere in the panel.
+        source = np.where(sources[idx] < 0, target.cutoff, sources[idx])
+        reason = np.where(source == t, "observed", np.where(source > t, "suspension", "delisting"))
+        obs = market.data.to_numpy()[source, idx]
+        if market.kind == "prices":
+            prices = obs
+        else:
+            # A new returns-based position starts with a unit price of one.
+            prices = np.divide(
+                account.values[idx],
+                account.quantity[idx],
+                out=np.ones(len(idx)),
+                where=account.quantity[idx] > 0,
+            )
+        quantity = delta[idx] / prices
+        trade = dict(
+            date=date,
+            decision_date=decision_date,
+            asset=market.assets.take(idx),
+            side=np.where(delta[idx] > 0, "buy", "sell"),
+            quantity=np.abs(quantity),
+            gross=np.abs(delta[idx]),
+        )
+        records.add("orders", **trade)
+        records.add(
+            "fills",
+            **trade,
+            source_date=market.dates.take(source),
+            reason=reason,
+            observation=obs,
+            price=prices,
+            fee=costs[idx],
+            cash_flow=-delta[idx] - costs[idx],
+        )
+        account.quantity[idx] += quantity
+    account.quantity[target.weights == 0] = 0
+    account.cash += sales - purchases - fees
+    intended_cash = target.cash_weight * after
+    if account.cash < -wealth * 1e-10 or abs(account.cash - intended_cash) > wealth * 1e-10:
+        raise OptimizationError("cash reconciliation failed after settlement")
+    account.cash = intended_cash
+    account.values = target.weights * after
+    account.strategic = True
+    records.add(
+        "turnover",
+        date=date,
+        decision_date=decision_date,
+        pre_trade_wealth=wealth,
+        planned=target.planned,
+        actual=actual,
+        purchases=purchases,
+        sales=sales,
+        fees=fees,
+    )
+    return sales, purchases, fees, actual
+
+
+def _record_fit(records, market, d, result, ctx):
+    diag = result.diagnostics
+    date = market.dates[d.window.cutoff]
+    execution = market.dates[d.window.execution]
+    gap = diag.get("max_budget_error")
+    residual = diag.get("idiosyncratic_risk_share")
+    denominator = diag.get("denominator")
+    if denominator is None and np.isfinite(result.volatility):
+        denominator = result.volatility**2
+    if "factor_risk_shares" in diag:
+        shares = diag["factor_risk_shares"]
+        targets = diag.get("factor_budgets")
+        coordinate = "factor"
+    else:
+        shares = diag.get("risk_shares", result.risk_contributions)
+        targets = diag.get("budgets")
+        coordinate = "asset"
+    if len(shares) and not shares.isna().all():
+        records.add(
+            "risk_contributions",
+            date=date,
+            execution_date=execution,
+            coordinate=coordinate,
+            label=shares.index,
+            target=targets.to_numpy() if targets is not None else np.nan,
+            realized=shares.to_numpy(),
+            denominator=denominator,
+            max_budget_error=gap,
+            residual=residual,
+        )
+    miss = gap is not None and gap > TOL
+    records.add(
+        "diagnostics",
+        date=date,
+        execution_date=execution,
+        component=ctx.component,
+        status="approximate" if miss else "success",
+        eligible_count=len(d.assets),
+        budget_lower=d.bounds[0] if d.bounds else None,
+        budget_upper=d.bounds[1] if d.bounds else None,
+        max_budget_error=gap,
+        denominator=denominator,
+        residual=residual,
+        shrinkage_intensity=ctx.diagnostics.get("shrinkage_intensity"),
+        seed=ctx.diagnostics.get("seed"),
+        check="risk budget" if miss else "",
+        message=f"maximum absolute risk share error {gap:.10g}" if miss else "",
+    )
+    if "convergence" in ctx.diagnostics:
+        table = ctx.diagnostics["convergence"]
+        records.add(
+            "diagnostics",
+            date=date,
+            execution_date=execution,
+            component="bayesian",
+            status="diagnostic",
+            parameter=table.index,
+            seed=ctx.diagnostics["seed"],
+            **{key: table[key].to_numpy() for key in table},
         )
 
 
-def _calendar(index: pd.Index, frequency: Frequency, start: int) -> np.ndarray:
-    if not isinstance(frequency, str):
-        return np.arange(start, len(index), integer(frequency, "rebalance"))
-    codes = {"monthly": "M", "quarterly": "Q", "yearly": "Y"}
-    if frequency not in codes:
-        raise ValueError(f"unknown rebalance frequency {frequency!r}")
-    if not isinstance(index, pd.DatetimeIndex):
-        raise ValueError("calendar rebalancing requires a DatetimeIndex")
-    periods = index.tz_localize(None).to_period(codes[frequency])
-    ends = np.flatnonzero(~periods.duplicated(keep="last"))
-    return ends[ends >= start]
+def _decide(
+    market: Market,
+    prepared: PreparedPipeline,
+    d: Decision,
+    account: _Account,
+    annual: int,
+    records: _Recorder,
+    ctx: FitContext,
+    explicit: np.ndarray | None,
+) -> _Target:
+    w = d.window
+    current = account.values / account.wealth
+    weights = np.zeros_like(current)
+    if explicit is not None:
+        weights[:] = explicit
+        cash_weight = max(0.0, 1.0 - float(weights.sum()))
+        if cash_weight < 8 * np.finfo(float).eps:
+            cash_weight = 0.0
+    else:
+        cash_weight = prepared.plan.pipeline.cash.weight
+        limits = d.limits.at_decision(
+            current, w.indices, d is prepared.decisions[0] and not account.strategic
+        )
+        if prepared.plan.historical:
+            sample = market.returns.iloc[w.start : w.stop, w.indices]
+        else:
+            sample = None
+        result = _allocate(prepared.plan, d, sample, limits, annual, ctx)
+        _record_fit(records, market, d, result, ctx)
+        error = result.diagnostics.get("max_budget_error")
+        cap = prepared.plan.pipeline.max_budget_error
+        if error is not None and cap is not None and error > cap:
+            raise OptimizationError(
+                f"maximum budget error {error:.12g} exceeds requested {cap:g}",
+                check="max_budget_error",
+                solver_status="approximate",
+            )
+        weights[w.indices] = result.weights.to_numpy()
+    planned = float(np.abs(weights - current).sum() / 2)
+    eligible = np.zeros(len(weights), dtype=bool)
+    eligible[w.indices] = True
+    idx = np.flatnonzero(eligible | (current > 0))
+    if not idx.size:
+        # Preserve a cash-only decision even when there are no eligible names.
+        idx = np.arange(len(weights))
+    records.add(
+        "target_weights",
+        date=market.dates[w.cutoff],
+        execution_date=market.dates[w.execution],
+        asset=market.assets.take(idx),
+        weight=weights[idx],
+        cash_weight=cash_weight,
+        eligible=eligible[idx],
+    )
+    return _Target(w.cutoff, weights, cash_weight, planned)
+
+
+def _record_close(
+    market,
+    t,
+    account,
+    records,
+    initial,
+    before,
+    marked,
+    opening_cash,
+    interest,
+    sales,
+    purchases,
+    fees,
+    turnover,
+):
+    date = market.dates[t]
+    net = account.wealth
+    account.gross *= marked / before
+    account.peak = max(account.peak, net)
+    records.add(
+        "returns",
+        date=date,
+        gross_return=marked / before - 1,
+        net_return=net / before - 1,
+        gross_wealth=account.gross,
+        net_wealth=net,
+        gross_nav=account.gross / initial,
+        net_nav=net / initial,
+        drawdown=net / account.peak - 1,
+        fees=fees,
+        turnover=turnover,
+        trade_executed=bool(sales or purchases),
+    )
+    records.add(
+        "cash",
+        date=date,
+        opening_cash=opening_cash,
+        interest=interest,
+        sales=sales,
+        purchases=purchases,
+        fees=fees,
+        closing_cash=account.cash,
+        weight=account.cash / net if net else np.nan,
+    )
+    idx = np.flatnonzero(account.values > 0)
+    if len(idx):
+        value = account.values[idx]
+        quantity = account.quantity[idx]
+        records.add(
+            "holdings",
+            date=date,
+            asset=market.assets.take(idx),
+            quantity=quantity,
+            price=value / quantity,
+            value=value,
+            weight=value / net,
+        )
+
+
+def _simulate(
+    market: Market,
+    prepared: PreparedPipeline,
+    study: Experiment,
+    path: Path | None = None,
+    explicit: dict[int, np.ndarray] | None = None,
+) -> StrategyResult:
+    """Mark and fill at a close first, then make decisions for subsequent closes."""
+    records = _Recorder(path)
+    p = prepared.plan.pipeline
+    config = pipeline_config(p)
+    annual = study.periods_per_year
+    rate = p.cash.annual_rate if study.sharpe_rate is None else study.sharpe_rate
+    if prepared.skipped is not None:
+        records.add("diagnostics", component="input", status="skipped", message=prepared.skipped)
+        return StrategyResult(
+            p.name,
+            "skipped",
+            records.finish(),
+            config,
+            {"reason": prepared.skipped},
+            periods_per_year=annual,
+            sharpe_rate=rate,
+        )
+    cash_rate = np.expm1(np.log1p(p.cash.annual_rate) / annual)
+    buy, sell = study.buy_bps / 10000, study.sell_bps / 10000
+    initial = fsum(prepared.initial_values) + prepared.initial_cash
+    account = _Account(
+        prepared.initial_values.copy(),
+        prepared.initial_quantities.copy(),
+        prepared.initial_cash,
+        initial,
+        initial,
+        bool(prepared.initial_values.any()),
+    )
+    schedule = {d.window.cutoff: d for d in prepared.decisions}
+    start = prepared.decisions[0].window.cutoff
+    pending = {}
+    ctx = FitContext()
+    failure = last_execution = None
+    status = "success"
+    for t in range(start, len(market.dates)):
+        ctx.component = "execution"
+        try:
+            if t > start:
+                before = account.wealth
+                opening_cash = account.cash
+                interest = opening_cash * cash_rate if account.strategic else 0.0
+                account.cash += interest
+                account.values *= 1 + market.valuation_returns[t]
+                if t in pending and t in market.exits:
+                    marks = market.exits[t]
+                    account.values[marks.assets] *= 1 + marks.moves
+                account.quantity[account.values == 0] = 0.0
+                marked = account.wealth
+                if not np.isfinite(marked) or marked < 0:
+                    raise OptimizationError("nonfinite or negative portfolio value")
+                sales = purchases = fees = turnover = 0.0
+                if t in pending and marked > 0:
+                    sales, purchases, fees, turnover = _execution(
+                        market, t, account, pending.pop(t), buy, sell, records
+                    )
+                    last_execution = t
+                if account.strategic or marked == 0:
+                    _record_close(
+                        market,
+                        t,
+                        account,
+                        records,
+                        initial,
+                        before,
+                        marked,
+                        opening_cash,
+                        interest,
+                        sales,
+                        purchases,
+                        fees,
+                        turnover,
+                    )
+                if account.wealth == 0:
+                    status = "ruin"
+                    failure = dict(
+                        date=str(market.dates[t].date()),
+                        component="execution",
+                        strategy=p.name,
+                        check="wealth",
+                        status=status,
+                        message="complete loss",
+                    )
+                    records.add(
+                        "diagnostics",
+                        date=market.dates[t],
+                        status=status,
+                        component="execution",
+                        check="wealth",
+                        message="complete loss",
+                    )
+                    break
+            if t in schedule:
+                d = schedule[t]
+                pending[d.window.execution] = _decide(
+                    market,
+                    prepared,
+                    d,
+                    account,
+                    annual,
+                    records,
+                    ctx,
+                    None if explicit is None else explicit[t],
+                )
+        except (
+            ArithmeticError,
+            MemoryError,
+            RuntimeError,
+            ValueError,
+            np.linalg.LinAlgError,
+        ) as exc:
+            status = "failed"
+            message = str(exc) or type(exc).__name__
+            date = market.dates[t]
+            warning = f"{p.name} failed at {ctx.component} on {date.date()}. {message}"
+            failure = dict(
+                strategy=p.name,
+                component=ctx.component,
+                date=str(date.date()),
+                status=status,
+                solver_status=getattr(exc, "solver_status", None),
+                check=getattr(exc, "check", type(exc).__name__),
+                message=message,
+                warning=warning,
+            )
+            records.add(
+                "diagnostics",
+                date=date,
+                component=ctx.component,
+                status=status,
+                solver_status=failure["solver_status"],
+                check=failure["check"],
+                message=message,
+            )
+            warnings.warn(warning, RuntimeWarning, stacklevel=2)
+            break
+    shortened = (
+        last_execution is not None
+        and explicit is None
+        and status == "success"
+        and _shortened(market.dates, last_execution, study.rebalance, study.rebalance_timing)
+    )
+    return StrategyResult(
+        p.name, status, records.finish(), config, failure, bool(shortened), annual, rate
+    )
+
+
+def backtest(
+    returns: pd.DataFrame | None = None,
+    targets: pd.DataFrame | None = None,
+    *,
+    prices: pd.DataFrame | None = None,
+    execution_lag: int = 1,
+    buy_bps: float = 0.0,
+    sell_bps: float = 0.0,
+    initial_holdings: Vector | None = None,
+    initial_cash: float | None = None,
+    annual_rate: float = 0.0,
+    periods_per_year: int = 252,
+) -> BacktestResult:
+    """Apply labeled decision-date noncash targets. Any remainder is strategic cash.
+
+    Opening holdings at the first cutoff are fractional shares for prices or
+    marked amounts for returns. With no holdings, initial_cash defaults to one.
+    """
+    from ._validation import scalar
+    from .components import FixedCash
+
+    if (returns is None) == (prices is None):
+        raise ValueError("supply exactly one of prices or returns")
+    lag = integer(execution_lag, "execution_lag")
+    integer(periods_per_year, "periods_per_year")
+    scalar(buy_bps, "buy_bps", minimum=0)
+    if scalar(sell_bps, "sell_bps", minimum=0) >= 10000:
+        raise ValueError("sell_bps must be less than 10000")
+    market = _market(returns, "returns") if prices is None else _market(prices, "prices")
+    signals = observations(targets, min_rows=1)
+    if set(signals.columns) != set(market.assets):
+        raise ValueError("target columns must match assets")
+    signals = signals.loc[:, market.assets]
+    values = signals.to_numpy()
+    if (values < 0).any() or (values.sum(axis=1) > 1 + 1e-12).any():
+        raise ValueError("targets must be nonnegative and sum to at most one")
+    cutoffs = market.dates.get_indexer(signals.index)
+    executions = cutoffs + lag
+    if (cutoffs < 0).any() or executions[-1] >= len(market.dates):
+        raise ValueError("each decision and execution must be in the market calendar")
+    if ((values > 0) & ~market.observed[executions]).any():
+        raise ValueError("cannot open or retain an unobserved position")
+    pipe = Pipeline("targets", EqualWeight(), cash=FixedCash(0.0, annual_rate))
+    study = Experiment(
+        "targets",
+        [pipe],
+        prices=prices,
+        returns=returns,
+        initial_holdings=initial_holdings,
+        initial_cash=initial_cash,
+        periods_per_year=periods_per_year,
+        buy_bps=buy_bps,
+        sell_bps=sell_bps,
+    )
+    initial, cash = _initial(study, market)
+    _prepare_exits(market, executions, initial)
+    opening = _opening_values(market, initial, cutoffs[0])
+    decisions = tuple(
+        Decision(
+            Window(i, i + lag, 0, i + 1, np.flatnonzero(market.observed[i + lag])),
+            market.assets,
+            _Limits(),
+        )
+        for i in cutoffs
+    )
+    prepared = PreparedPipeline(_resolve(pipe), decisions, opening, initial, cash)
+    return _simulate(market, prepared, study, explicit=dict(zip(cutoffs, values, strict=True)))
 
 
 def walk_forward(
     returns: pd.DataFrame,
-    strategy: Strategy,
+    pipeline: Pipeline,
     *,
     lookback: int = 252,
-    rebalance: Frequency = "monthly",
-    execution_lag: int = 1,
-    transaction_cost_bps: float = 2.5,
-) -> BacktestResult:
-    """Fit on trailing windows through t. Trade at t + lag and earn from t + lag + 1.
-
-    The strategy sees only its history and returns an Allocation, labeled Series
-    or mapping of fully invested weights. An integer rebalance interval counts
-    observations from the end of the first full window.
-    """
-    frame = observations(returns)
-    window = integer(lookback, "lookback", 2)
-    lag = integer(execution_lag, "execution_lag", 0)
-    dates = _calendar(frame.index, rebalance, window - 1)
-    dates = dates[dates + lag + 1 < len(frame)]
-    if len(dates) == 0:
-        raise ValueError("no eligible decision after lookback and execution lag")
-    values = []
-    for t in dates:
-        try:
-            output = strategy(frame.iloc[t + 1 - window : t + 1].copy())
-            allocation = output.weights if isinstance(output, Allocation) else output
-            values.append(weights(allocation, frame.columns, "strategy weights"))
-        except Exception as exc:
-            exc.add_note(f"Decision date {frame.index[t]}")
-            raise
-    targets = pd.DataFrame(values, index=frame.index[dates], columns=frame.columns)
-    return backtest(frame, targets, execution_lag=lag, transaction_cost_bps=transaction_cost_bps)
-
-
-def backtest(
-    returns: pd.DataFrame,
-    targets: pd.DataFrame,
-    *,
-    execution_lag: int = 1,
-    transaction_cost_bps: float = 2.5,
-) -> BacktestResult:
-    """Apply decision-date targets to returns, starting from cash at first execution.
-
-    A row of daily records the return and the fee at the start of that return
-    interval. Trades are indexed by the preceding close. Turnover is the sum of
-    absolute changes across instruments. The funding cash leg is implicit and free.
-    """
-    data = observations(returns)
-    signals = observations(targets, min_rows=1)
-    lag = integer(execution_lag, "execution_lag", 0)
-    fee = scalar(transaction_cost_bps, "transaction_cost_bps", minimum=0) / 10_000
-    if (data < -1).any().any():
-        raise ValueError("realized simple asset returns cannot fall below -100%")
-    if set(signals.columns) != set(data.columns):
-        raise ValueError("target columns must match return columns")
-    signals = signals.loc[:, data.columns]
-    if not np.allclose(signals.sum(axis=1), 1, atol=1e-7, rtol=0):
-        raise ValueError("target weights must sum to one")
-    positions = data.index.get_indexer(signals.index)
-    if (positions < 0).any():
-        raise ValueError("every decision date must exist in the return index")
-    execution = positions + lag
-    if execution[-1] + 1 >= len(data):
-        raise ValueError("a target has no return period after its execution date")
-    start = execution[0] + 1
-    dates = data.index[start:]
-    trade_lookup = {position + 1: k for k, position in enumerate(execution)}
-    r = data.to_numpy()
-    desired = signals.to_numpy()
-    active = np.zeros(len(data.columns))
-    trades = np.zeros_like(desired)
-    held = np.empty_like(r[start:])
-    turnover = np.zeros(len(dates))
-    gross = np.zeros(len(dates))
-    for i, t in enumerate(range(start, len(data))):
-        if t in trade_lookup:
-            k = trade_lookup[t]
-            trades[k] = desired[k] - active
-            turnover[i] = np.abs(trades[k]).sum()
-            active = desired[k]
-        held[i] = active
-        gross[i] = active @ r[t]
-        if gross[i] <= -1 or turnover[i] * fee >= 1:
-            raise ValueError(f"nonpositive portfolio wealth at {dates[i]}")
-        active = active * (1 + r[t]) / (1 + gross[i])
-    cost = fee * turnover
-    net = (1 + gross) * (1 - cost) - 1
-    nav = np.cumprod(1 + net)
-    if not np.isfinite(nav).all() or np.any(nav <= 0):
-        raise ValueError("nonfinite or nonpositive wealth path")
-    peak = np.maximum.accumulate(np.maximum(nav, 1.0))
-    daily = pd.DataFrame(
-        {
-            "gross_return": gross,
-            "net_return": net,
-            "net_nav": nav,
-            "drawdown": nav / peak - 1,
-            "turnover": turnover,
-            "transaction_cost": cost,
-            "trade_executed": dates.isin(data.index[execution + 1]),
-        },
-        index=dates,
+    **settings,
+) -> StrategyResult:
+    """Run one built-in rolling pipeline in memory using the experiment engine."""
+    study = Experiment(
+        "walk_forward", [pipeline], returns=returns, training=Rolling(lookback), **settings
     )
-    return BacktestResult(
-        daily=daily,
-        held_weights=pd.DataFrame(held, index=dates, columns=data.columns),
-        targets=signals,
-        trades=pd.DataFrame(trades, index=data.index[execution], columns=data.columns),
-    )
+    return study.run(save=False).strategies[pipeline.name]
