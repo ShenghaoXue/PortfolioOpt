@@ -1,6 +1,6 @@
 # Methods and conventions
 
-[Quick start](../README.md) · [Experiment guide](workflow.md) · [Python source](../src/portfolio_opt/)
+[Quick start](../README.md) · [Experiment guide](workflow.md) · [Python source](../portfolio_opt/)
 
 ## Inputs and estimates
 

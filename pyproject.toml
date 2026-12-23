@@ -31,12 +31,12 @@ reporting = ["matplotlib>=3.9"]
 examples = ["matplotlib>=3.9", "certifi>=2024.2.2"]
 
 [tool.setuptools.packages.find]
-where = ["src"]
+include = ["portfolio_opt", "portfolio_opt.*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
-pythonpath = [".", "src"]
+pythonpath = ["."]
 
 [tool.ruff]
 line-length = 100

@@ -1,6 +1,6 @@
 # Covariance shrinkage for portfolio construction
 
-[Quick start](../README.md) · [Estimator source](../src/portfolio_opt/_shrinkage.py) · [Reproduce the comparisons](../examples/shrinkage.py)
+[Quick start](../README.md) · [Estimator source](../portfolio_opt/_shrinkage.py) · [Reproduce the comparisons](../examples/shrinkage.py)
 
 **Standalone `estimate` defaults to Ledoit–Wolf.** A pipeline selects its estimator explicitly. A minimum-variance optimizer can put too much weight on directions that happen to look safe in a short sample. Shrinkage reduces the influence of those estimation errors. The choice of target matters. In the [simulations below](#known-covariance), shrinking to a common correlation worked well for assets sharing a market factor. Rotating the same returns changed the ranking.
 

@@ -45,7 +45,7 @@ portfolio-opt run --name robust --prices examples/prices.csv --strategy robust \
 
 ## Selecting components
 
-An estimator must be explicit whenever a strategy needs one. `po.REGISTRY` exposes each component class, inputs, outputs and supported limits. `allocation_info` in [components.py](../src/portfolio_opt/components.py) resolves the measure-specific cases. Unknown identifiers, user functions, dependency mismatches and unsupported limits fail before execution. A configured component with no consumer is skipped with one warning and a manifest entry.
+An estimator must be explicit whenever a strategy needs one. `po.REGISTRY` exposes each component class, inputs, outputs and supported limits. `allocation_info` in [components.py](../portfolio_opt/components.py) resolves the measure-specific cases. Unknown identifiers, user functions, dependency mismatches and unsupported limits fail before execution. A configured component with no consumer is skipped with one warning and a manifest entry.
 
 | Pipeline field | Python constructors | Configuration identifiers |
 |---|---|---|
