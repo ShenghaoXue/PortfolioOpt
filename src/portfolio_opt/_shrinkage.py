@@ -32,8 +32,6 @@ def _oas_extended(x: np.ndarray, sample: np.ndarray) -> tuple[np.ndarray, float]
 def _unknown_mean(x: np.ndarray, sample: np.ndarray) -> tuple[np.ndarray, float]:
     """Scaled identity and covariance estimation error from Oriol & Miot (2025)."""
     t, p = x.shape
-    if t < 4:
-        raise ValueError("lw_unknown_mean requires at least 4 observations")
     target = np.eye(p) * (sample.trace() / p)
     # Lemmas 4-10 simplified in ordinary (unnormalized) Frobenius units.
     # Both b² and the distance to the target have the same factor of p.
@@ -153,8 +151,6 @@ def _stein_kernel(values: np.ndarray, bandwidth: float) -> tuple[np.ndarray, np.
 def inverse_shrinkage(x: np.ndarray, method: InverseMethod) -> np.ndarray:
     """Ledoit & Wolf (2022) LIS, GIS and trace-preserving QIS."""
     n, p = len(x) - 1, x.shape[1]
-    if p > n and method != "qis":
-        raise ValueError(f"{method} requires more observations than assets. Use qis for wide data")
     if p == 1:
         return x.T @ x / n
 

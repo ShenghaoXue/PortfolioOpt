@@ -1,4 +1,4 @@
-"""Compare covariance estimators on simulated panels and, optionally, US industries."""
+"""Compare covariance estimators on simulated panels."""
 
 import argparse
 from pathlib import Path
@@ -7,7 +7,8 @@ import numpy as np
 import pandas as pd
 
 import portfolio_opt as po
-from examples.industry_data import ROOT, fingerprint, industry_returns
+
+ROOT = Path(__file__).resolve().parents[1]
 
 METHODS = (
     "sample",
@@ -77,61 +78,11 @@ def simulate(*, trials: int = 200, seed: int = 6241) -> pd.DataFrame:
     return pd.concat(summaries, names=["distribution", "observations", "method"])
 
 
-def _industry_run(data: pd.DataFrame, method: po.CovarianceMethod) -> dict[str, float]:
-    forecasts = []
-
-    def allocate(history):
-        forecast = po.estimate(history, periods_per_year=12, method=method)
-        forecasts.append(forecast)
-        return po.mean_variance(forecast)
-
-    run = po.walk_forward(
-        data, allocate, lookback=60, rebalance=3, execution_lag=1, transaction_cost_bps=2.5
-    )
-    # Score only the months actually earned after each trade. The same
-    # trailing arithmetic mean is used for every method in the comparison.
-    scores = []
-    intervals = run.daily.groupby(run.daily["trade_executed"].cumsum())
-    for forecast, (_, interval) in zip(forecasts, intervals, strict=True):
-        residuals = data.loc[interval.index] - forecast.expected_returns / 12
-        root = np.linalg.cholesky(forecast.covariance.to_numpy() / 12)
-        whitened = np.linalg.solve(root, residuals.to_numpy().T)
-        scores.extend(np.log(root.diagonal()).sum() + 0.5 * np.sum(whitened**2, axis=0))
-    metrics = run.metrics(periods_per_year=12)
-    intensities = [f.shrinkage_intensity for f in forecasts if f.shrinkage_intensity is not None]
-    return {
-        "months": len(scores),
-        "decisions": len(forecasts),
-        "mean_intensity": np.mean(intensities) if intensities else np.nan,
-        "log_loss": np.mean(scores),
-        "annual_volatility": metrics.annual_volatility,
-        "annual_turnover": metrics.annual_turnover,
-        "mean_largest_weight": run.targets.max(axis=1).mean(),
-    }
-
-
-def historical(data: pd.DataFrame) -> pd.DataFrame:
-    """Compare monthly covariance forecasts and long-only minimum variance portfolios."""
-    summary = pd.DataFrame.from_dict(
-        {method: _industry_run(data, method) for method in METHODS}, orient="index"
-    )
-    summary.index.name = "method"
-    summary["log_loss_vs_sample"] = summary["log_loss"] - summary.loc["sample", "log_loss"]
-    return summary
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--industry", action="store_true", help="Also run the industry backtest")
     parser.add_argument("--output", type=Path, default=ROOT / "results")
     args = parser.parse_args()
     args.output.mkdir(exist_ok=True, parents=True)
     simulated = simulate()
     simulated.to_csv(args.output / "shrinkage_simulation.csv")
     print(simulated.round(5).to_string(), flush=True)
-    if args.industry:
-        data = industry_returns()
-        print(f"Input fingerprint {fingerprint(data)}", flush=True)
-        observed = historical(data)
-        observed.to_csv(args.output / "shrinkage_industry.csv")
-        print(observed.round(5).to_string())

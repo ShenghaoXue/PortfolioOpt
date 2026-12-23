@@ -17,8 +17,8 @@ from ._validation import (
     scalar,
     weights,
 )
-from .constraints import Constraints, _rules, _solve
-from .estimation import Moments, estimate
+from .constraints import TOL, Constraints, _Limits, _resolve_limits, _rules, _solve
+from .estimation import Moments, _estimate
 from .result import Allocation, _allocation
 
 Objective = Literal["min_variance", "max_sharpe", "utility", "max_return"]
@@ -27,7 +27,7 @@ Objective = Literal["min_variance", "max_sharpe", "utility", "max_return"]
 def _ratio(
     moments: Moments,
     numerator: np.ndarray,
-    limits: Constraints | None,
+    limits: _Limits,
     target_return: float | None = None,
     target_volatility: float | None = None,
 ) -> Allocation:
@@ -36,22 +36,16 @@ def _ratio(
     scale = cp.Variable(nonneg=True)
     x = cp.Variable(len(moments.assets))
     rules = _rules(x, moments, limits, scale)
-    if not numerator.any() or (
-        numerator.max() <= 0
-        and (limits is None or (np.isscalar(limits.lower) and limits.lower >= 0))
-    ):
+    if not limits.invested or numerator.max() <= 0:
         raise OptimizationError("ratio requires a feasible portfolio with positive numerator")
     rules.append((numerator / np.max(np.abs(numerator))) @ x == 1)
     root = risk_root(moments.covariance.to_numpy())
     if target_return is not None:
         rules.append(
-            moments.expected_returns.to_numpy() @ x
-            >= scalar(target_return, "target_return") * scale
+            moments.expected_returns.to_numpy() @ x >= (target_return - limits.cash_return) * scale
         )
     if target_volatility is not None:
-        rules.append(
-            cp.norm(root @ x) <= scalar(target_volatility, "target_volatility", minimum=0) * scale
-        )
+        rules.append(cp.norm(root @ x) <= target_volatility * scale)
     # Boundary solvers can return a tiny positive variance for a riskless
     # optimum. Test feasibility in the covariance null space before dividing.
     eigenvalues = np.sum(root**2, axis=1)
@@ -68,12 +62,25 @@ def _ratio(
         if check.status != cp.INFEASIBLE:
             raise OptimizationError("zero risk with positive numerator is possible or unresolved")
     risk_scale = np.sqrt(eigenvalues.max())
-    w = _solve(cp.Minimize(cp.sum_squares((root / risk_scale) @ x)), rules, x)
-    result = _allocation(moments, w)
+    w = _solve(cp.Minimize(cp.sum_squares((root / risk_scale) @ x)), rules, x, limits, moments)
+    result = _allocation(moments, w, limits=limits)
+    _check_targets(result, result.expected_return, target_return, target_volatility)
     if result.volatility <= 0 or numerator @ w <= 0:
         raise OptimizationError("ratio is undefined for zero risk or nonpositive numerator")
     result.diagnostics["ratio"] = float(numerator @ w / result.volatility)
     return result
+
+
+def _check_targets(
+    result: Allocation,
+    forecast: float,
+    floor: float | None,
+    cap: float | None,
+) -> None:
+    if floor is not None and forecast < floor - TOL:
+        raise OptimizationError("return floor missed after normalization")
+    if cap is not None and result.volatility > cap + TOL:
+        raise OptimizationError("volatility ceiling missed after normalization")
 
 
 def mean_variance(
@@ -98,52 +105,103 @@ def mean_variance(
     l2 penalizes the sum of squared weights. Max Sharpe uses a separate
     homogeneous program and needs positive attainable excess return.
     """
-    penalty = scalar(l2, "l2", minimum=0)
-    if objective == "max_sharpe":
-        if penalty or mean_uncertainty is not None:
-            raise ValueError("max_sharpe does not accept l2 or mean_uncertainty")
-        excess = moments.expected_returns.to_numpy() - scalar(risk_free_rate, "risk_free_rate")
-        return _ratio(moments, excess, constraints, target_return, target_volatility)
-    if objective not in ("min_variance", "max_return", "utility"):
+    limits = _resolve_limits(constraints, moments.assets)
+    if objective not in ("min_variance", "max_return", "utility", "max_sharpe"):
         raise ValueError(f"unknown mean-variance objective {objective!r}")
-    x = cp.Variable(len(moments.assets))
-    rules = _rules(x, moments, constraints)
-    root = risk_root(moments.covariance.to_numpy())
-    variance = cp.sum_squares(root @ x)
-    forecast = moments.expected_returns.to_numpy() @ x
+    scalar(l2, "l2", minimum=0)
+    if objective == "max_sharpe":
+        if l2 or mean_uncertainty is not None:
+            raise ValueError("max_sharpe does not accept l2 or mean_uncertainty")
+        scalar(risk_free_rate, "risk_free_rate")
+    if objective == "utility":
+        positive(risk_aversion, "risk_aversion")
+    if target_return is not None:
+        scalar(target_return, "target_return")
+    if target_volatility is not None:
+        scalar(target_volatility, "target_volatility", minimum=0)
     if mean_uncertainty is not None:
         if objective == "min_variance" and target_return is None:
             raise ValueError("mean_uncertainty needs a return objective or target_return")
-        radius = scalar(uncertainty_radius, "uncertainty_radius", minimum=0)
-        error_root = risk_root(
-            covariance_array(mean_uncertainty, moments.assets, "mean_uncertainty")
-        )
-        forecast -= radius * cp.norm(error_root @ x)
+        scalar(uncertainty_radius, "uncertainty_radius", minimum=0)
+        mean_uncertainty = covariance_array(mean_uncertainty, moments.assets, "mean_uncertainty")
+    return _mean_variance(
+        moments,
+        objective,
+        limits,
+        target_return=target_return,
+        target_volatility=target_volatility,
+        risk_aversion=risk_aversion,
+        risk_free_rate=risk_free_rate,
+        l2=l2,
+        mean_uncertainty=mean_uncertainty,
+        uncertainty_radius=uncertainty_radius,
+    )
+
+
+def _mean_variance(
+    moments: Moments,
+    objective: Objective,
+    limits: _Limits,
+    *,
+    target_return: float | None = None,
+    target_volatility: float | None = None,
+    risk_aversion: float = 3.0,
+    risk_free_rate: float = 0.0,
+    l2: float = 0.0,
+    mean_uncertainty: np.ndarray | None = None,
+    uncertainty_radius: float = 1.0,
+) -> Allocation:
+    if not limits.invested:
+        result = _allocation(moments, np.zeros(len(moments.assets)), limits=limits)
+        _check_targets(result, result.expected_return, target_return, target_volatility)
+        return result
+    if objective == "max_sharpe":
+        excess = moments.expected_returns.to_numpy() - risk_free_rate
+        excess += (limits.cash_return - (1 - limits.invested) * risk_free_rate) / limits.invested
+        return _ratio(moments, excess, limits, target_return, target_volatility)
+    x = cp.Variable(len(moments.assets))
+    rules = _rules(x, moments, limits)
+    if objective != "max_return" or target_volatility is not None:
+        root = risk_root(moments.covariance.to_numpy())
+        variance = cp.sum_squares(root @ x)
+    forecast = moments.expected_returns.to_numpy() @ x + limits.cash_return
+    if mean_uncertainty is not None:
+        error_root = risk_root(mean_uncertainty)
+        forecast -= uncertainty_radius * cp.norm(error_root @ x)
     if target_return is not None:
-        rules.append(forecast >= scalar(target_return, "target_return"))
+        rules.append(forecast >= target_return)
     if target_volatility is not None:
-        rules.append(cp.norm(root @ x) <= scalar(target_volatility, "target_volatility", minimum=0))
+        rules.append(cp.norm(root @ x) <= target_volatility)
     if objective == "min_variance":
         loss = variance
     elif objective == "utility":
-        loss = 0.5 * positive(risk_aversion, "risk_aversion") * variance - forecast
+        loss = 0.5 * risk_aversion * variance - forecast
     else:
         loss = -forecast
-    if penalty:
-        loss += penalty * cp.sum_squares(x)
+    if l2:
+        loss += l2 * cp.sum_squares(x)
     if objective == "min_variance":
         # Normalize tiny quadratic coefficients so the absolute solver gap
         # does not dominate the entire objective on low-volatility universes.
-        unit = max(float(moments.covariance.to_numpy().diagonal().max()), penalty)
+        unit = max(float(moments.covariance.to_numpy().diagonal().max()), l2)
         if unit > 0:
             loss = loss / unit
-    w = _solve(cp.Minimize(loss), rules, x)
+    w = _solve(cp.Minimize(loss), rules, x, limits, moments)
     diagnostics = {}
     if mean_uncertainty is not None:
         diagnostics["worst_case_return"] = float(
-            moments.expected_returns.to_numpy() @ w - radius * np.linalg.norm(error_root @ w)
+            moments.expected_returns.to_numpy() @ w
+            + limits.cash_return
+            - uncertainty_radius * np.linalg.norm(error_root @ w)
         )
-    return _allocation(moments, w, **diagnostics)
+    result = _allocation(moments, w, limits=limits, **diagnostics)
+    _check_targets(
+        result,
+        diagnostics.get("worst_case_return", result.expected_return),
+        target_return,
+        target_volatility,
+    )
+    return result
 
 
 def efficient_frontier(
@@ -151,13 +209,17 @@ def efficient_frontier(
 ) -> list[Allocation]:
     """Trace the efficient branch from minimum variance to maximum feasible return."""
     n = integer(points, "points", 2)
-    low = mean_variance(moments, constraints=constraints)
-    high = mean_variance(moments, "max_return", constraints=constraints)
+    return _frontier(moments, n, _resolve_limits(constraints, moments.assets))
+
+
+def _frontier(moments: Moments, n: int, limits: _Limits) -> list[Allocation]:
+    low = _mean_variance(moments, "min_variance", limits)
+    high = _mean_variance(moments, "max_return", limits)
     if high.expected_return - low.expected_return <= 1e-9:
         return [low]
     targets = np.linspace(low.expected_return, high.expected_return, n)
     return [low] + [
-        mean_variance(moments, constraints=constraints, target_return=float(t) - 1e-10)
+        _mean_variance(moments, "min_variance", limits, target_return=float(t) - 1e-10)
         for t in targets[1:]
     ]
 
@@ -166,7 +228,10 @@ def maximum_diversification(
     moments: Moments, *, constraints: Constraints | None = None
 ) -> Allocation:
     """Maximize the ratio of weighted individual volatilities to portfolio volatility."""
-    return _ratio(moments, np.sqrt(moments.covariance.to_numpy().diagonal()), constraints)
+    limits = _resolve_limits(constraints, moments.assets)
+    if not limits.invested:
+        return _allocation(moments, np.zeros(len(moments.assets)), limits=limits)
+    return _ratio(moments, np.sqrt(moments.covariance.to_numpy().diagonal()), limits)
 
 
 def minimum_tracking_error(
@@ -174,11 +239,17 @@ def minimum_tracking_error(
 ) -> Allocation:
     """Find the feasible portfolio closest to a target in annual active risk."""
     reference = weights(benchmark, moments.assets, "benchmark")
+    return _tracking_error(moments, reference, _resolve_limits(constraints, moments.assets))
+
+
+def _tracking_error(moments: Moments, reference: np.ndarray, limits: _Limits) -> Allocation:
     x = cp.Variable(len(reference))
     root = risk_root(moments.covariance.to_numpy())
     obj = cp.Minimize(cp.sum_squares(root @ (x - reference)))
-    w = _solve(obj, _rules(x, moments, constraints), x)
-    return _allocation(moments, w, tracking_error=float(np.linalg.norm(root @ (w - reference))))
+    w = _solve(obj, _rules(x, moments, limits), x, limits, moments)
+    return _allocation(
+        moments, w, limits=limits, tracking_error=float(np.linalg.norm(root @ (w - reference)))
+    )
 
 
 def minimum_cvar(
@@ -192,23 +263,44 @@ def minimum_cvar(
     """Minimize empirical one-period expected shortfall with an optional annual return floor."""
     if not 0 < scalar(confidence, "confidence") < 1:
         raise ValueError("confidence must lie in (0, 1)")
+    if target_return is not None:
+        scalar(target_return, "target_return")
     scenarios = observations(returns)
-    moments = estimate(scenarios, periods_per_year=periods_per_year, method="sample")
+    annual = integer(periods_per_year, "periods_per_year")
+    return _minimum_cvar(
+        scenarios,
+        confidence,
+        annual,
+        _resolve_limits(constraints, scenarios.columns),
+        target_return,
+    )
+
+
+def _minimum_cvar(
+    scenarios: pd.DataFrame,
+    confidence: float,
+    annual: int,
+    limits: _Limits,
+    target_return: float | None,
+) -> Allocation:
+    moments = _estimate(scenarios, annual)
     x = cp.Variable(len(moments.assets))
     threshold = cp.Variable()
     losses = -(scenarios.to_numpy() @ x)
     risk = threshold + cp.sum(cp.pos(losses - threshold)) / (len(scenarios) * (1 - confidence))
-    rules = _rules(x, moments, constraints)
+    rules = _rules(x, moments, limits)
     if target_return is not None:
-        rules.append(
-            moments.expected_returns.to_numpy() @ x >= scalar(target_return, "target_return")
-        )
-    w = _solve(cp.Minimize(risk), rules, x)
+        rules.append(moments.expected_returns.to_numpy() @ x + limits.cash_return >= target_return)
+    w = _solve(cp.Minimize(risk), rules, x, limits, moments)
     # Evaluate the empirical tail, counting only the necessary mass at ties.
     losses = -(scenarios.to_numpy() @ w)
     quantile = float(np.quantile(losses, confidence, method="inverted_cdf"))
     es = quantile + np.maximum(losses - quantile, 0).mean() / (1 - confidence)
-    return _allocation(moments, w, var=quantile, cvar=float(es), confidence=confidence)
+    result = _allocation(
+        moments, w, limits=limits, var=quantile, cvar=float(es), confidence=confidence
+    )
+    _check_targets(result, result.expected_return, target_return, None)
+    return result
 
 
 def scenario_utility(
@@ -225,8 +317,18 @@ def scenario_utility(
     """
     a = positive(risk_aversion, "risk_aversion")
     scenarios = observations(returns)
-    moments = estimate(scenarios, periods_per_year=periods_per_year, method="sample")
+    annual = integer(periods_per_year, "periods_per_year")
+    return _scenario_utility(scenarios, a, annual, _resolve_limits(constraints, scenarios.columns))
+
+
+def _scenario_utility(
+    scenarios: pd.DataFrame,
+    a: float,
+    annual: int,
+    limits: _Limits,
+) -> Allocation:
+    moments = _estimate(scenarios, annual)
     x = cp.Variable(len(moments.assets))
     objective = cp.Minimize(cp.log_sum_exp(-a * (scenarios.to_numpy() @ x)) / a)
-    w = _solve(objective, _rules(x, moments, constraints), x)
-    return _allocation(moments, w)
+    w = _solve(objective, _rules(x, moments, limits), x, limits, moments)
+    return _allocation(moments, w, limits=limits)

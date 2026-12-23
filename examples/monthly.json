@@ -1,0 +1,17 @@
+{
+  "name": "monthly_risk",
+  "prices": "prices.csv",
+  "asset_classes": {"A": "Equity", "B": "Equity", "C": "Bonds"},
+  "training": {"type": "rolling", "observations": 252},
+  "rebalance": "monthly",
+  "rebalance_timing": "next_period_start",
+  "pipelines": [{
+    "name": "risk_budget",
+    "covariance": {"type": "ledoit_wolf"},
+    "allocation": {"type": "risk_parity", "budget": {"type": "equal"}},
+    "cash": {"type": "fixed", "weight": 0.10, "annual_rate": 0.02},
+    "constraints": {
+      "class_bounds": {"Equity": {"lower": 0.20, "upper": 0.60}}
+    }
+  }]
+}

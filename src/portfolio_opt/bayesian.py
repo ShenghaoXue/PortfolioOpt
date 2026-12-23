@@ -10,7 +10,7 @@ from arviz_stats.base import array_stats
 from scipy.stats import invwishart
 
 from ._validation import covariance_array, integer, observations, positive, scalar
-from .estimation import Moments
+from .estimation import Moments, _moments
 
 Model = Literal["niw", "hierarchical", "student_t"]
 
@@ -31,6 +31,31 @@ class BayesianPosterior:
     hyperparameter_draws: dict[str, np.ndarray]
     predictive: Moments
     predictive_returns: pd.DataFrame
+
+    seed: int | None
+
+    @property
+    def posterior_mean(self) -> pd.Series:
+        return self.predictive.expected_returns
+
+    @cached_property
+    def conditional_covariance(self) -> pd.DataFrame:
+        """Posterior expectation of conditional covariance, annualized linearly."""
+        assets = self.predictive.assets
+        return pd.DataFrame(
+            self.covariance_draws.mean(axis=(0, 1)) * self.predictive.periods_per_year,
+            index=assets,
+            columns=assets,
+        )
+
+    @cached_property
+    def mean_covariance(self) -> pd.DataFrame:
+        """Uncertainty of the one-period mean, in the same units as predictive risk."""
+        return self.predictive.covariance - self.conditional_covariance
+
+    @property
+    def predictive_covariance(self) -> pd.DataFrame:
+        return self.predictive.covariance
 
     @cached_property
     def diagnostics(self) -> pd.DataFrame:
@@ -98,30 +123,84 @@ def sample_posterior(
     the target, and the mean prior carries 10% of the window's sample size.
     Pass explicit priors to avoid estimating these from the same sample.
     """
-    if model not in ("niw", "hierarchical", "student_t"):
-        raise ValueError(f"unknown Bayesian model {model!r}")
     data = observations(returns)
     annual = integer(periods_per_year, "periods_per_year")
-    draws = integer(draws, "draws", 8)
-    warmup = integer(warmup, "warmup", 0)
-    chains = integer(chains, "chains", 2)
-    if seed is not None:
-        seed = integer(seed, "seed", 0)
-    m0 = scalar(prior_mean, "prior_mean")
-    strength = positive(covariance_strength, "covariance_strength")
+    settings = _prepare_sampler(
+        data.columns,
+        model=model,
+        draws=draws,
+        warmup=warmup,
+        chains=chains,
+        seed=seed,
+        prior_mean=prior_mean,
+        mean_strength=mean_strength,
+        prior_covariance=prior_covariance,
+        covariance_strength=covariance_strength,
+        student_df=student_df,
+    )
+    return _fit_posterior(data, annual, **settings)
+
+
+def _prepare_sampler(
+    assets: pd.Index,
+    *,
+    model: Model,
+    draws: int,
+    warmup: int,
+    chains: int,
+    seed: int | None,
+    prior_mean: float,
+    mean_strength: float | None,
+    prior_covariance: pd.DataFrame | None,
+    covariance_strength: float,
+    student_df: float,
+) -> dict:
+    if model not in ("niw", "hierarchical", "student_t"):
+        raise ValueError(f"unknown Bayesian model {model!r}")
+    target = None
+    if prior_covariance is not None:
+        target = covariance_array(prior_covariance, assets, "prior_covariance")
+        if np.linalg.eigvalsh(target)[0] <= 0:
+            raise ValueError("prior covariance must be positive definite")
+    if model == "student_t" and scalar(student_df, "student_df") <= 2:
+        raise ValueError("student_df must exceed 2 for a finite covariance")
+    return dict(
+        model=model,
+        draws=integer(draws, "draws", 8),
+        warmup=integer(warmup, "warmup", 0),
+        chains=integer(chains, "chains", 2),
+        seed=None if seed is None else integer(seed, "seed", 0),
+        m0=scalar(prior_mean, "prior_mean"),
+        strength=positive(covariance_strength, "covariance_strength"),
+        mean_strength=None if mean_strength is None else positive(mean_strength, "mean_strength"),
+        target=target,
+        student_df=student_df,
+    )
+
+
+def _fit_posterior(
+    data: pd.DataFrame,
+    annual: int,
+    *,
+    model: Model,
+    draws: int,
+    warmup: int,
+    chains: int,
+    seed: int | None,
+    m0: float,
+    strength: float,
+    mean_strength: float | None,
+    target: np.ndarray | None,
+    student_df: float,
+) -> BayesianPosterior:
     x = data.to_numpy()
     n, d = x.shape
-    kappa = 0.1 * n if mean_strength is None else positive(mean_strength, "mean_strength")
-    target = (
-        np.diag(x.var(axis=0, ddof=1))
-        if prior_covariance is None
-        else covariance_array(prior_covariance, data.columns, "prior_covariance")
-    )
-    if np.linalg.eigvalsh(target)[0] <= 0:
-        raise ValueError("prior covariance must be positive definite")
+    kappa = 0.1 * n if mean_strength is None else mean_strength
+    if target is None:
+        target = np.diag(x.var(axis=0, ddof=1))
+        if np.any(target.diagonal() <= 0) or np.any(np.ptp(x, axis=0) == 0):
+            raise ValueError("empirical prior covariance must be positive definite")
     heavy = model == "student_t"
-    if heavy and scalar(student_df, "student_df") <= 2:
-        raise ValueError("student_df must exceed 2 for a finite covariance")
     variance_multiplier = student_df / (student_df - 2) if heavy else 1.0
     nu0 = d + 1 + strength
     prior_scale = target * (strength / variance_multiplier)
@@ -187,11 +266,7 @@ def sample_posterior(
     center = means.mean(axis=(0, 1))
     centered = means.reshape(-1, d) - center
     covariance = covariances.mean(axis=(0, 1)) + centered.T @ centered / (draws * chains)
-    moments = Moments(
-        pd.Series(annual * center, index=data.columns),
-        pd.DataFrame(annual * covariance, index=data.columns, columns=data.columns),
-        annual,
-    )
+    moments = _moments(data.columns, annual * center, annual * covariance, annual)
     rng = np.random.default_rng(streams[-1])
     shocks = rng.normal(size=means.shape)
     if heavy:
@@ -205,4 +280,5 @@ def sample_posterior(
         hyper,
         moments,
         pd.DataFrame(scenarios.reshape(-1, d), columns=data.columns),
+        seed,
     )

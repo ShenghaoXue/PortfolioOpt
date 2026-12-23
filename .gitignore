@@ -227,3 +227,8 @@ __marimo__/
 /data/
 /results/
 /.venv*/
+
+# Local experiment inputs and private ledgers
+/outputs/
+/inputs/
+/output/

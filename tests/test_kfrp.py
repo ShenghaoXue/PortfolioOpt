@@ -16,18 +16,26 @@ def loadings(history):
 
 
 def test_factor_contributions_against_cokurtosis(history, loadings):
-    # Fix the weights so the residual is nonzero. Reconstruct equation 14
+    # Reconstruct equation 14
     # independently from the full co-kurtosis matrix for this small panel.
     result = po.kurtosis_factor_risk_parity(
         history,
         loadings.iloc[::-1],
         {"Rates": 0.65, "Equity": 0.35},
-        max_weight=0.25,
+        constraints=po.Constraints(
+            asset_classes={
+                "Growth": "Equity",
+                "Value": "Equity",
+                "Credit": "Bonds",
+                "Gold": "Commodity",
+            },
+            class_bounds={"Bonds": {"lower": 0.65}},
+        ),
         periods_per_year=12,
     )
     d = result.diagnostics
     pd.testing.assert_frame_equal(d["loadings"], loadings)
-    np.testing.assert_allclose(result.weights, 0.25)
+    assert result.weights.Credit >= 0.65 - 1e-7
     w = result.weights.to_numpy()
     x = (history - history.mean()).to_numpy()
     pairs = np.array([np.kron(row, row) for row in x])
@@ -61,7 +69,7 @@ def test_factor_contributions_against_cokurtosis(history, loadings):
 
 def test_analytic_objective_gradient(history, loadings):
     x = (history - history.mean()).to_numpy()
-    w = np.array([0.17, 0.53, -0.1, 0.4])
+    w = np.array([0.17, 0.33, 0.1, 0.4])
     a = loadings.to_numpy()
     inverse = np.linalg.pinv(a)
     budget = np.array([0.3, 0.7])
@@ -119,7 +127,7 @@ def test_fit_factor_returns_with_intercepts(history, loadings):
     np.testing.assert_allclose(rescaled.weights, direct.weights, atol=1e-8)
 
 
-def test_pca_basis_truncation_and_backtest(history):
+def test_pca_basis_truncation(history):
     full = po.kurtosis_factor_risk_parity(history)
     d = full.diagnostics
     pd.testing.assert_frame_equal(
@@ -130,7 +138,7 @@ def test_pca_basis_truncation_and_backtest(history):
 
     def strategy(window):
         return po.kurtosis_factor_risk_parity(
-            window, budgets={"PC2": 0.4, "PC1": 0.6}, n_components=2, max_weight=0.4
+            window, budgets={"PC2": 0.4, "PC1": 0.6}, n_components=2
         )
 
     fit = strategy(history.iloc[:100])
@@ -140,40 +148,31 @@ def test_pca_basis_truncation_and_backtest(history):
         basis, po.pca_risk_parity(history.iloc[:100]).diagnostics["loadings"].iloc[:, :2]
     )
     np.testing.assert_allclose(fit.diagnostics["factor_budgets"], [0.6, 0.4])
-    run = po.walk_forward(history, strategy, lookback=100, rebalance=50)
-    np.testing.assert_allclose(run.targets.iloc[0], fit.weights, atol=1e-10)
-    np.testing.assert_allclose(run.targets.sum(axis=1), 1)
-    assert run.targets.min().min() >= 0
-    assert run.targets.max().max() <= 0.4 + 1e-9
     # Truncated PCA only needs the retained directions to be identifiable.
     small = strategy(history.iloc[:3])
     assert small.diagnostics["loadings"].shape == (4, 2)
 
 
-def test_short_limit_and_nonzero_budget_gap():
+def test_long_only_nonzero_budget_gap():
     data = pd.DataFrame([[1, 0], [0, -1], [-1, 0], [0, 1]], columns=["A", "B"])
     model = pd.DataFrame([[1, 1], [1, -1]], index=data.columns, columns=["Common", "Spread"])
     budget = {"Common": 0.1, "Spread": 0.9}
-    long = po.kurtosis_factor_risk_parity(data, model, budget)
-    signed = po.kurtosis_factor_risk_parity(data, model, budget, max_weight=1.3, max_short=0.3)
-    np.testing.assert_allclose(np.sort(long.weights), [0, 1], atol=1e-9)
-    np.testing.assert_allclose(np.sort(signed.weights), [-0.3, 1.3], atol=1e-9)
-    assert 0 < signed.diagnostics["max_budget_error"] < long.diagnostics["max_budget_error"]
+    result = po.kurtosis_factor_risk_parity(data, model, budget)
+    np.testing.assert_allclose(np.sort(result.weights), [0, 1], atol=1e-9)
+    assert result.diagnostics["max_budget_error"] > 0
 
 
-def test_short_solution_near_single_asset_portfolio():
-    # A long-heavy local minimum competes with exact parity just past zero.
-    data = pd.DataFrame([[1, 0], [0, 0.1], [-1, 0], [0, -0.1]], columns=["A", "B"])
-    model = pd.DataFrame({"Spread": [-1.0, 0.5]}, index=data.columns)
-    result = po.kurtosis_factor_risk_parity(data, model, max_short=0.3, max_weight=1.3)
-    assert -0.1 < result.weights["A"] < 0
-    assert result.diagnostics["max_budget_error"] < 1e-7
+def _equal_classes():
+    return po.Constraints(
+        asset_classes={"A": "Bonds", "B": "Equity"},
+        class_bounds={"Bonds": {"lower": 0.5, "upper": 0.5}},
+    )
 
 
 def test_signed_residual_is_not_clipped():
     data = pd.DataFrame([[1, 0], [0, -2], [-1, 0], [0, 2]], columns=["A", "B"])
     model = pd.DataFrame({"Market": [1, 2]}, index=data.columns)
-    d = po.kurtosis_factor_risk_parity(data, model, max_weight=0.5).diagnostics
+    d = po.kurtosis_factor_risk_parity(data, model, constraints=_equal_classes()).diagnostics
     assert d["idiosyncratic_risk_share"] < 0
     assert d["factor_risk_shares"].sum() + d["idiosyncratic_risk_share"] == pytest.approx(1)
     assert d["factor_risk_contributions"].sum() + d["idiosyncratic_risk"] == pytest.approx(
@@ -208,9 +207,6 @@ def test_kfrp_rejects_invalid_models(history, loadings):
         {"n_components": 0},
         {"n_components": True},
         {"n_components": 5},
-        {"max_weight": 0.24},
-        {"max_weight": 1.1},
-        {"max_short": -0.1},
         {"periods_per_year": 0},
     ]:
         with pytest.raises(ValueError):
@@ -223,4 +219,4 @@ def test_kfrp_rejects_invalid_models(history, loadings):
 def test_hedged_portfolio_has_no_fourth_moment_shares(history, offset):
     hedge = pd.DataFrame({"A": history.Growth, "B": offset - history.Growth})
     with pytest.raises(po.OptimizationError, match="zero portfolio risk"):
-        po.kurtosis_factor_risk_parity(hedge, n_components=1, max_weight=0.5)
+        po.kurtosis_factor_risk_parity(hedge, n_components=1, constraints=_equal_classes())

@@ -1,14 +1,14 @@
 """Volatility and fourth-moment factor budgets, optimized in asset weights."""
 
-import warnings
-from collections.abc import Callable
+from typing import Literal
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import minimize
 
-from ._validation import OptimizationError, Vector, integer, labels, numeric, observations, scalar
-from .estimation import Moments, estimate
+from ._fit import _fit_shares, _share_fit
+from ._validation import OptimizationError, Vector, integer, labels, numeric, observations
+from .constraints import Constraints, _Limits, _resolve_limits
+from .estimation import _check_covariance, _covariance, _estimate, _moments
 from .result import Allocation, _allocation
 from .risk import _budget, _scenario_weights
 
@@ -16,10 +16,7 @@ from .risk import _budget, _scenario_weights
 def _pca_loadings(data: pd.DataFrame, n_components: int | None = None) -> pd.DataFrame:
     """Orient each standardized-return principal direction by its largest entry."""
     raw = data.to_numpy()
-    n = raw.shape[1]
-    k = n if n_components is None else integer(n_components, "n_components")
-    if k > n or k >= len(raw):
-        raise ValueError("PCA needs at least as many assets and more observations than components")
+    k = raw.shape[1] if n_components is None else n_components
     std = raw.std(axis=0, ddof=1)
     if np.any(std <= 0) or np.any(np.ptp(raw, axis=0) == 0):
         raise ValueError("PCA requires positive asset volatilities")
@@ -34,164 +31,106 @@ def _pca_loadings(data: pd.DataFrame, n_components: int | None = None) -> pd.Dat
     )
 
 
-def _fit_factor_budgets(
-    loss: Callable[[np.ndarray], tuple[float, np.ndarray]],
-    std: np.ndarray,
-    max_weight: float,
-    *,
-    max_short: float = 0.0,
-    exact: np.ndarray | None = None,
-    include_corners: bool = False,
-) -> np.ndarray:
-    """Fit a differentiable factor-share objective from multiple feasible starts."""
-    n = len(std)
-    short = scalar(max_short, "max_short", minimum=0)
-    cap = scalar(max_weight, "max_weight")
-    if not 1 / n <= cap <= 1 + short:
-        raise ValueError("max_weight must be between 1 / asset count and 1 + max_short")
-    equal = np.full(n, 1 / n)
-    if n == 1 or cap == 1 / n:
-        if not np.isfinite(loss(equal)[0]):
-            raise OptimizationError("zero portfolio risk makes factor shares undefined")
-        return equal
-    if (
-        exact is not None
-        and exact.max() <= cap
-        and -np.minimum(exact, 0).sum() <= short
-        and loss(exact)[0] < 1e-15
-    ):
-        return exact
-
-    # Equal weights can be stationary along an axis of a symmetric factor model.
-    starts = [equal]
-    inv_vol = (1 / std) / (1 / std).sum()
-    if inv_vol.max() <= cap:
-        starts.append(inv_vol)
-    corners = np.eye(n)
-    tilt = min(0.8, (cap - 1 / n) / (1 - 1 / n))
-    starts.extend(tilt * corner + (1 - tilt) * equal for corner in corners)
-    # Fourth-moment shares can change rapidly near a single-asset position.
-    if include_corners and cap >= 1:
-        starts.extend(corners)
-
-    # Split w = long - short only when borrowing is allowed. This keeps the
-    # aggregate short limit linear even when a position changes sign.
-    objective = loss
-    bounds = [(0, cap)] * n
-    net = np.ones(n)
-    rules = []
-    if short:
-
-        def signed_loss(z: np.ndarray) -> tuple[float, np.ndarray]:
-            value, gradient = loss(z[:n] - z[n:])
-            return value, np.concatenate((gradient, -gradient))
-
-        objective = signed_loss
-        starts = [np.concatenate((w, np.zeros(n))) for w in starts]
-        bounds += [(0, short)] * n
-        net = np.concatenate((net, -net))
-        side = np.concatenate((np.zeros(n), np.ones(n)))
-        rules.append({"type": "ineq", "fun": lambda z: short - side @ z, "jac": lambda z: -side})
-    rules.append(
-        {"type": "eq", "fun": lambda z: z[:n].sum() - z[n:].sum() - 1, "jac": lambda z: net}
-    )
-    best = None
-    for start in starts:
-        # Older SciPy releases warn when they clip a trial step a few ulps
-        # outside a bound. Check the final allocation independently below.
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore",
-                message="Values in x were outside bounds during a minimize step, clipping to bounds",
-                category=RuntimeWarning,
-                module=r"scipy\.optimize\._slsqp_py",
-            )
-            candidate = minimize(
-                objective,
-                start,
-                jac=True,
-                method="SLSQP",
-                bounds=bounds,
-                constraints=rules,
-                options={"maxiter": 1000, "ftol": 1e-13},
-            )
-        if not candidate.success or not np.isfinite(candidate.fun):
-            continue
-        if best is None or candidate.fun < best.fun:
-            best = candidate
-        if best.fun < 1e-15:
-            break
-    if best is None:
-        raise OptimizationError("factor risk budget fit failed at every starting point")
-    w = best.x[:n] - best.x[n:] if short else best.x
-    if (
-        not np.isfinite(w).all()
-        or abs(w.sum() - 1) > 1e-8
-        or w.max() > cap + 1e-8
-        or -np.minimum(w, 0).sum() > short + 1e-8
-    ):
-        raise OptimizationError("factor solution violates asset bounds or full investment")
-    return w / w.sum()
+def _check_pca(n: int, p: int, k: int | None = None) -> int:
+    count = p if k is None else integer(k, "n_components")
+    if count > p or count >= n:
+        raise ValueError(
+            f"PCA needs at least {count} assets and {count + 1} observations, got {p} and {n}"
+        )
+    return count
 
 
 def pca_risk_parity(
     returns: pd.DataFrame,
     budgets: Vector | None = None,
     *,
+    factor_budgets: Vector | None = None,
     periods_per_year: int = 252,
     shrinkage: float = 0.05,
-    max_weight: float = 1.0,
+    constraints: Constraints | None = None,
+    measure: Literal["volatility", "downside"] = "volatility",
+    fit: Literal["shares", "amounts"] = "shares",
 ) -> Allocation:
-    """Fit long-only asset weights to factor risk budgets by multistart least squares.
+    """Match factor contributions using a full oriented basis of standardized returns.
 
-    Learn the complete orthogonal basis from standardized returns. Rotate
-    unstandardized returns for factor risk estimation. Squared loadings map
-    asset budgets to factors. The fit is nonconvex and can be approximate.
-    max_weight caps each asset. Check max_budget_error for the realized gap.
+    Map asset budgets through squared loadings or supply direct PC budgets.
+    The amounts loss minimizes volatility times the Euclidean share error.
     """
     data = observations(returns)
-    budget = _budget(data.columns, budgets)
-    raw = data.to_numpy()
+    annual = integer(periods_per_year, "periods_per_year")
+    k = _check_pca(*data.shape)
+    if budgets is not None and factor_budgets is not None:
+        raise ValueError("specify either asset budgets or factor_budgets")
+    if measure not in ("volatility", "downside") or fit not in ("shares", "amounts"):
+        raise ValueError("invalid PCA risk measure or fit")
+    if fit == "amounts" and measure != "volatility":
+        raise ValueError("amounts requires PCA volatility")
+    _check_covariance("diagonal", *data.shape, shrinkage, 63)
+    limits = _resolve_limits(constraints, data.columns)
+    if limits.reference is not None:
+        raise ValueError("PCA does not support a tracking error limit")
+    direct = factor_budgets is not None
+    names = pd.Index([f"PC{i + 1}" for i in range(k)])
+    budget = _budget(names, factor_budgets) if direct else _budget(data.columns, budgets)
+    if not limits.invested:
+        return _allocation(_estimate(data, annual), np.zeros(k), limits=limits)
     basis = _pca_loadings(data)
-    loadings = basis.to_numpy()
-    names = basis.columns
-    factors = pd.DataFrame(raw @ loadings, index=data.index, columns=names)
-    factor_cov = estimate(
-        factors, method="diagonal", shrinkage=shrinkage, periods_per_year=periods_per_year
-    ).covariance.to_numpy()
-    factor_budget = budget @ (loadings**2)
-    asset_cov = loadings @ factor_cov @ loadings.T
-    moments = Moments(
-        data.mean() * periods_per_year,
-        pd.DataFrame(asset_cov, index=data.columns, columns=data.columns),
-        periods_per_year,
+    factors = data.to_numpy() @ basis.to_numpy()
+    if not direct:
+        budget = budget @ (basis.to_numpy() ** 2)
+    cov = None
+    if measure == "volatility":
+        cov = _covariance(factors, "diagonal", shrinkage, 63)[0] * annual
+    return _pca_fit(
+        data,
+        basis,
+        budget,
+        annual,
+        limits,
+        fit,
+        covariance=cov,
+        scenarios=factors if cov is None else None,
     )
 
-    def shares(w: np.ndarray) -> np.ndarray:
-        exposure = w @ loadings
-        contributions = exposure * (factor_cov @ exposure)
-        return contributions / contributions.sum()
 
-    def loss(w: np.ndarray) -> tuple[float, np.ndarray]:
-        exposure = w @ loadings
-        marginal = factor_cov @ exposure
-        variance = exposure @ marginal
-        parts = exposure * marginal / variance
-        residual = parts - factor_budget
-        derivative = (
-            np.diag(marginal) + exposure[:, None] * factor_cov - 2 * np.outer(parts, marginal)
-        ) / variance
-        return float(residual @ residual), 2 * loadings @ (derivative.T @ residual)
-
-    w = _fit_factor_budgets(loss, raw.std(axis=0, ddof=1), max_weight)
-    achieved = shares(w)
+def _pca_fit(
+    data: pd.DataFrame,
+    basis: pd.DataFrame,
+    budget: np.ndarray,
+    annual: int,
+    limits: _Limits,
+    fit: str,
+    *,
+    covariance: np.ndarray | None = None,
+    scenarios: np.ndarray | None = None,
+    standalone: np.ndarray | None = None,
+) -> Allocation:
+    v = basis.to_numpy()
+    raw = data.to_numpy()
+    if covariance is not None:
+        moments = _moments(data.columns, annual * raw.mean(axis=0), v @ covariance @ v.T, annual)
+    else:
+        moments = _estimate(data, annual)
+    w, shares, denom = _share_fit(
+        raw.std(axis=0, ddof=1),
+        budget,
+        limits,
+        basis=v,
+        covariance=covariance,
+        scenarios=scenarios,
+        standalone=standalone,
+        amount_loss=fit == "amounts",
+    )
     return _allocation(
         moments,
         w,
+        limits=limits,
         loadings=basis,
-        factor_budgets=pd.Series(factor_budget, index=names),
-        factor_risk_shares=pd.Series(achieved, index=names),
-        max_budget_error=float(np.max(np.abs(achieved - factor_budget))),
+        denominator=denom,
+        fit=fit,
+        factor_budgets=pd.Series(budget, index=basis.columns),
+        factor_risk_shares=pd.Series(shares, index=basis.columns),
+        max_budget_error=float(np.max(np.abs(shares - budget))),
     )
 
 
@@ -213,19 +152,27 @@ def _factor_loadings(
         labels(loadings.columns, "factors")
         if set(loadings.index) != set(data.columns):
             raise ValueError("loading rows must match return assets")
+        if loadings.shape[1] > data.shape[1]:
+            raise ValueError("loadings must have full column rank")
         matrix = numeric(loadings.loc[data.columns], "loadings")
         return pd.DataFrame(matrix, index=data.columns, columns=loadings.columns)
     if factor_returns is None:
-        return _pca_loadings(data, n_components)
+        return _pca_loadings(data, _check_pca(*data.shape, n_components))
 
     factors = observations(factor_returns)
     if not factors.index.equals(data.index):
         raise ValueError("factor_returns and asset returns must have identical observation dates")
+    if factors.shape[1] >= len(data) or factors.shape[1] > data.shape[1]:
+        raise ValueError("too many factors for the training dimensions")
+    return _ols_loadings(data, factors)
+
+
+def _ols_loadings(data: pd.DataFrame, factors: pd.DataFrame) -> pd.DataFrame:
     # Centering both panels fits a separate intercept for each asset.
     # Scale before the rank check so changes of factor units are harmless.
     x = factors.to_numpy()
     y = data.to_numpy()
-    if x.shape[1] >= len(x) or np.any(np.ptp(x, axis=0) == 0):
+    if np.any(np.ptp(x, axis=0) == 0):
         raise ValueError("centered factor_returns must have full column rank")
     centered = x - x.mean(axis=0)
     units = np.max(np.abs(centered), axis=0)
@@ -296,8 +243,7 @@ def kurtosis_factor_risk_parity(
     factor_returns: pd.DataFrame | None = None,
     n_components: int | None = None,
     periods_per_year: int = 252,
-    max_weight: float = 1.0,
-    max_short: float = 0.0,
+    constraints: Constraints | None = None,
 ) -> Allocation:
     """Fit kurtosis-based factor risk parity (KFRP) in asset weights.
 
@@ -306,22 +252,33 @@ def kurtosis_factor_risk_parity(
     (default all components). Factor budgets default to equal shares of
     total fourth-root risk. Use factor names, e.g. PC1 and PC2 for PCA.
 
-    The portfolio is fully invested. max_weight caps each long position and
-    max_short caps aggregate short exposure (0.30 permits a 130/30 book).
     The nonconvex fit can be approximate. Inspect max_budget_error and
     idiosyncratic_risk_share. Risk amounts in diagnostics are per observation.
     """
     data = observations(returns)
-    moments = estimate(data, method="sample", periods_per_year=periods_per_year)
+    annual = integer(periods_per_year, "periods_per_year")
+    limits = _resolve_limits(constraints, data.columns)
+    if limits.reference is not None:
+        raise ValueError("KFRP does not support a tracking error limit")
+    if not limits.invested:
+        return _allocation(_estimate(data, annual), np.zeros(len(data.columns)), limits=limits)
     model = _factor_loadings(data, loadings, factor_returns, n_components)
     names = model.columns
     budget = _budget(names, budgets)
+    return _kfrp(data, model, budget, annual, limits)
+
+
+def _kfrp(
+    data: pd.DataFrame, model: pd.DataFrame, budget: np.ndarray, annual: int, limits: _Limits
+) -> Allocation:
+    moments = _estimate(data, annual)
+    names = model.columns
     matrix = model.to_numpy()
 
     # A change of factor units cancels between exposures and marginals.
     # Scale columns before the rank check and inversion to exploit this.
     units = np.max(np.abs(matrix), axis=0)
-    if len(names) > len(data.columns) or np.any(units == 0):
+    if np.any(units == 0):
         raise ValueError("loadings must have full column rank")
     a = matrix / units
     if np.linalg.matrix_rank(a) != len(names):
@@ -339,14 +296,7 @@ def kurtosis_factor_risk_parity(
         return _kurtosis_loss(w, x, a, inverse, budget)
 
     exact = _factor_portfolio(x, a, inverse, budget)
-    w = _fit_factor_budgets(
-        loss,
-        x.std(axis=0, ddof=1),
-        max_weight,
-        max_short=max_short,
-        exact=exact,
-        include_corners=True,
-    )
+    w = _fit_shares(loss, x.std(axis=0, ddof=1), limits, exact=exact, corners=True)
     terms = _fourth_terms(w, x)
     if terms is None:
         raise OptimizationError("zero portfolio risk makes factor shares undefined")
@@ -358,6 +308,8 @@ def kurtosis_factor_risk_parity(
         moments,
         w,
         risk_measure="fourth_moment",
+        denominator=risk,
+        limits=limits,
         total_risk=risk,
         risk_shares=pd.Series(w * g, index=data.columns),
         loadings=model,

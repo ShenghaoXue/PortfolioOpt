@@ -1,4 +1,5 @@
 include README.md
-recursive-include docs *.md *.png
+include docs/methods.md docs/workflow.md docs/shrinkage.md docs/shrinkage.png
+include examples/prices.csv examples/monthly.json
 recursive-include examples *.py
 recursive-include tests *.py
